@@ -132,12 +132,23 @@ async function capture(baseUrl, dir) {
   const action = (number, name) => row(number).locator(".pr-action", { hasText: name });
 
   // Mine starts folded; it is opened off-camera so every labelled row is in
-  // view without scrolling. Down from the filter then selects the first row,
-  // which adds Enter to the keys the footer shows.
+  // view without scrolling. #1295 is merged off-camera too, in its two
+  // clicks, so its row already says what was done. The first row is then
+  // selected from the filter, which adds Enter to the keys the footer shows.
   await setOpen(true);
   await app.locator(".pr-section-toggle", { hasText: "Mine" }).click();
   await row("#2320").waitFor();
-  await app.locator(".header-search-input").press("ArrowDown");
+  await action("#1295", "Merge").click();
+  await row("#1295").locator(".pr-action.is-armed").click();
+  await state("#1295").filter({ hasText: "Merged" }).waitFor();
+  // The clicks left the selection on #1295. Escape hands the keys back to
+  // the filter, and Up from there walks the selection to the first row.
+  await page.keyboard.press("Escape");
+  const first = app.locator("li.is-selected", { hasText: "#1284" });
+  for (let presses = 0; presses < 5 && !(await first.count()); presses++) {
+    await app.locator(".header-search-input").press("ArrowUp");
+  }
+  await first.waitFor();
   await app.locator(".key-hint", { hasText: "Open" }).waitFor();
   await page.mouse.move(2, 400);
   // Let the chevron finish its rotation before any frame is taken.
@@ -149,21 +160,21 @@ async function capture(baseUrl, dir) {
   await snap(900);
   await setOpen(true);
   await hideCursor();
-  if ((await trayCount()) !== "4") throw new Error("tray should show 4");
-  // The targets on the right down to the hovered row sit close together, so
+  if ((await trayCount()) !== "5") throw new Error("tray should show 5");
+  // The targets on the right down to the second row sit close together, so
   // their chips are spread by hand, in the targets' own top-to-bottom order
   // so no two lines cross. The second slot (90) is left for Light or dark,
-  // which lands last.
+  // which lands last, and the third (135) for the snooze pick.
   const BEAT = 1700;
-  await label(tray, "right", "4 PRs waiting on you", 50);
+  await label(tray, "right", "5 PRs waiting on you", 50);
   await snap(BEAT);
   await label(app.locator(".pr-section-pinned .pr-section-label"), "left", "Todo is the tray number");
   await snap(BEAT);
-  await label(row("#415").locator(".pr-updated"), "right", "Your turn first, and for how long", 150);
+  await label(row("#415").locator(".pr-updated"), "right", "Your turn first, and for how long", 175);
   await snap(BEAT);
-  await label(state("#415"), "right", "Only required checks count", 190);
+  await label(state("#415"), "right", "Only required checks count", 215);
   await snap(BEAT);
-  await label(state("#2320"), "right", "Merge queue position");
+  await label(state("#2320"), "right", "Merge queue position and ETA");
   await snap(BEAT);
   await label(state("#2317"), "right", "Your team was asked to review");
   await snap(BEAT);
@@ -173,27 +184,32 @@ async function capture(baseUrl, dir) {
   await snap(BEAT);
   await label(row("#1284").locator(".pr-unread"), "left", "Unread from people, never bots", 150);
   await snap(BEAT);
+  await label(state("#1301"), "right", "Copilot stopped to ask you");
+  await snap(BEAT);
+  await label(state("#1295"), "right", "Merge it from the row");
+  await snap(BEAT);
   // A row's action bar shows while the row is hovered or holds keyboard
-  // focus, so two rows can have theirs open at once: #1295 by focus, #2322
-  // under the pointer. The bar opens beside the row's state, and a write's
-  // ring takes in both, so its line never crosses the state. Snooze is the
-  // inner button of its bar, so its chip sits below the row: its line then
-  // meets the bottom corner of its ring instead of crossing Copilot's.
-  await action("#1295", "Merge").focus();
-  await label([action("#1295", "Merge"), state("#1295")], "right", "Merge it from the row");
-  await snap(BEAT);
-  // Focus in a row changes the keys the footer offers, so the footer is
-  // ringed only now, around the hints it rests on.
-  await label(app.locator(".key-hints"), "left", "Drive it from the keyboard");
-  await snap(BEAT);
+  // focus, so two rows can have theirs open at once: #2322 under the
+  // pointer, #1284 by focus. The bar opens beside the row's state, and a
+  // bar's ring takes in both, so its line never crosses the state.
   await row("#2322").hover();
-  await label(action("#2322", "Snooze"), "right", "Snooze until it changes", 366);
-  await snap(BEAT);
   await label(
     [action("#2322", "Fix with Copilot"), state("#2322")],
     "right",
     "Ask Copilot to fix a conflict",
   );
+  await snap(BEAT);
+  // S on a row opens its pick of durations, which stands down by itself
+  // after a few seconds: it is opened last, and every frame from here to the
+  // end is taken before it goes.
+  await row("#1284").locator(".pr-row").focus();
+  await page.keyboard.press("s");
+  const pick = row("#1284").getByRole("group", { name: "Snooze for" });
+  await label([pick, state("#1284")], "right", "Snooze, and pick how long", 135);
+  await snap(BEAT);
+  // Focus in a row changes the keys the footer offers, so the footer is
+  // ringed only now, around the hints it rests on.
+  await label(app.locator(".key-hints"), "left", "Drive it from the keyboard");
   await snap(BEAT);
   await page.evaluate(() => document.getElementById("os").removeAttribute("hidden"));
   // The loop rests on the summary, then shows it again in the dark palette.
@@ -204,15 +220,16 @@ async function capture(baseUrl, dir) {
   await label(app.getByRole("button", { name: "Settings" }), "right", "Light or dark", 90);
   await snap(3500);
 
+  if (!(await pick.isVisible())) throw new Error("the snooze pick closed mid-capture");
   // No PR was opened or snoozed, so the count must not have moved.
-  if ((await trayCount()) !== "4") throw new Error("tray should still show 4");
+  if ((await trayCount()) !== "5") throw new Error("tray should still show 5");
   const chips = await page.locator(".chip").evaluateAll((nodes) =>
     nodes.map((node) => {
       const { left, top, right, bottom } = node.getBoundingClientRect();
       return { text: node.textContent, left, top, right, bottom };
     }),
   );
-  if (chips.length !== 14) throw new Error(`want 14 labels, got ${chips.length}`);
+  if (chips.length !== 15) throw new Error(`want 15 labels, got ${chips.length}`);
   const popoverBox = await page.locator("#popover").boundingBox();
   for (const [i, a] of chips.entries()) {
     if (a.left < 0 || a.right > 1120) throw new Error(`"${a.text}" runs off the stage`);
@@ -226,7 +243,7 @@ async function capture(baseUrl, dir) {
     }
   }
   const total = frames.reduce((sum, frame) => sum + frame.duration, 0);
-  if (total !== 29200) throw new Error(`loop is ${total}ms, want 29200`);
+  if (total !== 30900) throw new Error(`loop is ${total}ms, want 30900`);
 
   await browser.close();
   if (errors.length) throw new Error(`page errors:\n${errors.join("\n")}`);
