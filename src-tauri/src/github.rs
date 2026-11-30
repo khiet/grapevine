@@ -580,11 +580,7 @@ impl<T: Transport> Client<'_, T> {
         variables: Value,
     ) -> Result<GraphQlResponse, GithubError> {
         let response = self.graphql(query, variables).await?;
-        if response
-            .errors
-            .iter()
-            .any(|e| e.kind.as_deref() == Some(RATE_LIMITED))
-        {
+        if is_quota_refusal(&response.errors) {
             return Err(GithubError::RateLimited {
                 reset_epoch_secs: None,
             });
@@ -1350,13 +1346,17 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether GitHub refused the query for quota, whatever else it says.
+fn is_quota_refusal(errors: &[GraphQlError]) -> bool {
+    errors
+        .iter()
+        .any(|e| e.kind.as_deref() == Some(RATE_LIMITED))
+}
+
 /// Folds a GraphQL-level error list into one typed error. GitHub tags quota
 /// refusals with `"type": "RATE_LIMITED"`.
 fn error_from_graphql(errors: Vec<GraphQlError>) -> GithubError {
-    if errors
-        .iter()
-        .any(|e| e.kind.as_deref() == Some(RATE_LIMITED))
-    {
+    if is_quota_refusal(&errors) {
         return GithubError::RateLimited {
             reset_epoch_secs: None,
         };
@@ -6116,6 +6116,8 @@ mod tests {
         );
     }
 
+    /// A null PR beside a quota refusal is not one gone by the follow-up:
+    /// skipping past it would hide the refusal from the sync loop.
     #[test]
     fn a_follow_up_rate_limited_beside_data_fails_the_fetch_as_rate_limited() {
         let github = Canned::new(vec![
