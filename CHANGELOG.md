@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.19.1](https://github.com/khiet/grapevine/compare/grapevine-v0.19.0...grapevine-v0.19.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* classify a GraphQL quota refusal once, with its reset time ([#184](https://github.com/khiet/grapevine/issues/184)) ([75079e5](https://github.com/khiet/grapevine/commit/75079e516c6de8299f09b2944d7ba62a82fd39ab)), closes [#183](https://github.com/khiet/grapevine/issues/183)
+* fail the open PR fetch on a RATE_LIMITED error beside data ([#182](https://github.com/khiet/grapevine/issues/182)) ([d20459a](https://github.com/khiet/grapevine/commit/d20459a4fe257d206364706fcdffd8ebf6d0c561)), closes [#181](https://github.com/khiet/grapevine/issues/181)
+* sync every watched repo within GitHub's per-query resource limit ([#174](https://github.com/khiet/grapevine/issues/174)) ([f993a1b](https://github.com/khiet/grapevine/commit/f993a1b70a3128d5746260a50fb7e1faaff3f738)), closes [#172](https://github.com/khiet/grapevine/issues/172)
+* time a Copilot tasks rate limit by the documented reset rule ([#186](https://github.com/khiet/grapevine/issues/186)) ([938b32d](https://github.com/khiet/grapevine/commit/938b32dc90868da39802c56e4144d575c0146c09)), closes [#185](https://github.com/khiet/grapevine/issues/185)
+
+
+### Performance
+
+* fetch PR detail only for PRs that changed since the last sync ([#176](https://github.com/khiet/grapevine/issues/176)) ([2a8a593](https://github.com/khiet/grapevine/commit/2a8a593f31c30fc0e4e8eaf97200cfd772e1940c)), closes [#173](https://github.com/khiet/grapevine/issues/173)
+* keep the PR details a failed repo did read ([#180](https://github.com/khiet/grapevine/issues/180)) ([1f7b669](https://github.com/khiet/grapevine/commit/1f7b6695d1b9bf79caecfc38301763e2fa063a0b)), closes [#178](https://github.com/khiet/grapevine/issues/178)
+
 ## [0.19.0](https://github.com/khiet/grapevine/compare/grapevine-v0.18.0...grapevine-v0.19.0) (2026-11-27)
 
 
