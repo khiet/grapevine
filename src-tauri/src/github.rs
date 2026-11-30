@@ -45,16 +45,18 @@ pub struct RateLimit {
     pub reset_epoch_secs: Option<u64>,
 }
 
-/// PRs per page of one repo.
+/// PRs per page of one repo. A page costs query points and resource-limit
+/// headroom by its size, used or not; 25 holds most repos' open PRs in one.
 const PAGE_SIZE: usize = 25;
 /// Open PRs one request may expect across its repos. GitHub caps the work a
 /// single query may use by how much PR data it carries, not by its repo
-/// count, and answers a query past the cap with null PR nodes.
+/// count, and refuses the PRs of a query past the cap.
 const MAX_PRS_PER_REQUEST: usize = 25;
 /// Page size for the one retry of a repo GitHub refused even on its own.
 const REFUSED_PAGE_SIZE: usize = 10;
 /// Requests one fetch of the open PRs may send, counting pagination, splits
-/// and retries, so no answer GitHub gives can keep a sync spinning.
+/// and retries, so no answer GitHub gives can keep a sync spinning. The
+/// repos still unread at the cap fail for that sync.
 const MAX_REQUESTS_PER_SYNC: usize = 50;
 /// The `type` of the error GitHub puts on each node it would not compute
 /// because the query went past its resource limit.
@@ -662,12 +664,15 @@ impl<T: Transport> Client<'_, T> {
                 None if team_search.is_some() => Vec::new(),
                 None => break,
             };
-            requests += 1;
-            if requests > MAX_REQUESTS_PER_SYNC {
-                return Err(GithubError::Other(
-                    "GitHub returned too many pages of pull requests.".into(),
-                ));
+            // Out of requests: the repos not read to their last page fail
+            // for this sync, and the ones that were stand. Their counts let
+            // the next sync fit them in fewer requests and get further.
+            if requests == MAX_REQUESTS_PER_SYNC {
+                let unread = request.into_iter().chain(queue.drain(..).flatten());
+                failed_repos.extend(unread.map(|repo| repo.full));
+                break;
             }
+            requests += 1;
             let mut query = String::from(
                 "query { viewer { login databaseId } rateLimit { remaining resetAt } ",
             );
@@ -695,9 +700,13 @@ impl<T: Transport> Client<'_, T> {
                 .filter(|e| e.kind.as_deref() == Some(RESOURCE_LIMITS_EXCEEDED))
                 .collect();
             let Some(mut data) = response.data else {
-                if !over_limit.is_empty() && !request.is_empty() {
-                    let alone = request.len() == 1;
-                    retry_refused(request, alone, &mut queue, &mut failed_repos);
+                let quota_refusal = response
+                    .errors
+                    .iter()
+                    .any(|e| e.kind.as_deref() == Some("RATE_LIMITED"));
+                if !over_limit.is_empty() && !quota_refusal && !request.is_empty() {
+                    let single_repo = request.len() == 1;
+                    retry_refused(request, single_repo, &mut queue, &mut failed_repos);
                     continue;
                 }
                 let error = error_from_graphql(response.errors);
@@ -750,21 +759,24 @@ impl<T: Transport> Client<'_, T> {
 
             // Past its resource limit GitHub still answers `data`, with each
             // PR node it would not compute, or the whole repo, replaced by
-            // null and an error naming where.
+            // null and an error naming where. A null PR node is read as a
+            // refusal whatever its error says: the page is short of a PR
+            // either way. A null repo with no such error has vanished.
             let named: HashSet<&str> = over_limit
                 .iter()
                 .filter_map(|e| e.path.first().and_then(Value::as_str))
                 .collect();
-            let whole_request = request.len() == 1;
+            let single_repo = request.len() == 1;
             let mut refused = Vec::new();
             let mut unfinished = Vec::new();
             for (i, mut repo) in request.into_iter().enumerate() {
                 let alias = format!("r{i}");
                 let answer = data.get_mut(alias.as_str()).filter(|v| !v.is_null());
-                if !over_limit.is_empty()
-                    && (named.contains(alias.as_str())
-                        || answer.as_deref().is_none_or(has_null_pr_node))
-                {
+                let was_refused = match answer.as_deref() {
+                    Some(answer) => named.contains(alias.as_str()) || has_null_pr_node(answer),
+                    None => !over_limit.is_empty(),
+                };
+                if was_refused {
                     refused.push(repo);
                     continue;
                 }
@@ -791,7 +803,7 @@ impl<T: Transport> Client<'_, T> {
             for repo in unfinished.into_iter().rev() {
                 queue.push_front(vec![repo]);
             }
-            retry_refused(refused, whole_request, &mut queue, &mut failed_repos);
+            retry_refused(refused, single_repo, &mut queue, &mut failed_repos);
         }
 
         for pr in &mut prs {
@@ -1331,12 +1343,13 @@ pub struct FetchedPrs {
     /// Watched repos GitHub would not serve in full, as the caller named
     /// them.
     pub failed_repos: Vec<String>,
-    /// How many open PRs each repo that answered has, keyed as the caller
-    /// named it. Feed it to the next fetch as `expected`.
+    /// How many open PRs each repo read to its last page has, keyed as the
+    /// caller named it; zero for a repo that has vanished. Feed it to the
+    /// next fetch as `expected`.
     pub open_counts: HashMap<String, usize>,
     pub rate_limit: Option<RateLimit>,
     /// The viewer's database id, which is how a Copilot task names its
-    /// creator. `None` when no round answered it.
+    /// creator. `None` when no request answered it.
     pub viewer_id: Option<u64>,
 }
 
@@ -1347,8 +1360,9 @@ pub struct FetchedPrs {
 /// [`MAX_PRS_PER_REQUEST`]. Requests go out one at a time.
 /// Vanished or inaccessible repos are skipped rather than failing the sync.
 /// A request GitHub refuses for its size is split and retried; a repo it
-/// refuses even alone is reported in `failed_repos` and the fetch succeeds
-/// without it.
+/// refuses even alone, or that is still unread once the fetch has sent
+/// [`MAX_REQUESTS_PER_SYNC`] requests, is reported in `failed_repos` and the
+/// fetch succeeds without it.
 /// Each PR also gets the state of the viewer's Copilot task behind it, read
 /// in one more request that `gate` may hold back and that cannot fail the
 /// fetch.
@@ -1840,15 +1854,15 @@ fn plan_requests(repos: &[String], expected: &HashMap<String, usize>) -> VecDequ
 
 /// Queues another try at the repos GitHub refused for the size of their
 /// request: in two halves, so repeated refusals end at one repo per request.
-/// `alone` says the refused request held a single repo; that repo gets one
+/// `single_repo` says the refused request held one repo; that repo gets one
 /// try at [`REFUSED_PAGE_SIZE`], and refused at that too it joins `failed`.
 fn retry_refused(
     mut refused: Vec<RepoFetch>,
-    alone: bool,
+    single_repo: bool,
     queue: &mut VecDeque<Vec<RepoFetch>>,
     failed: &mut Vec<String>,
 ) {
-    if !alone {
+    if !single_repo {
         let second = refused.split_off(refused.len().div_ceil(2));
         for half in [second, refused] {
             if !half.is_empty() {
@@ -4786,9 +4800,9 @@ mod tests {
     }
 
     /// A repo that never stops reporting another page must not keep the sync
-    /// spinning: the fetch gives up after 50 requests.
+    /// spinning: after 50 requests it fails for this sync, with no rows.
     #[test]
-    fn a_fetch_that_never_reaches_a_last_page_stops_at_the_request_cap() {
+    fn a_repo_that_never_reaches_a_last_page_fails_at_the_request_cap() {
         let endless = || {
             ok(prs_round(
                 5000,
@@ -4801,14 +4815,32 @@ mod tests {
         };
         let github = Canned::new((0..50).map(|_| endless()).collect());
 
-        let result = fetch_open(&github, &["acme/widgets"]);
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
 
-        assert_eq!(
-            result.err(),
-            Some(GithubError::Other(
-                "GitHub returned too many pages of pull requests.".into()
-            ))
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+        assert!(fetched.prs.is_empty());
+        assert_eq!(github.request_count(), 50);
+    }
+
+    /// Repos never fetched take a request each, so more than 50 of them
+    /// cannot all be read in one sync. The ones read stand, and their counts
+    /// let the next sync share requests and reach the rest.
+    #[test]
+    fn repos_past_the_request_cap_fail_and_the_ones_read_stand() {
+        let repos: Vec<String> = (0..52).map(|i| format!("acme/r{i}")).collect();
+        let never_fetched: Vec<(&str, Option<usize>)> =
+            repos.iter().map(|repo| (repo.as_str(), None)).collect();
+        let github = Canned::new(
+            (0..50)
+                .map(|i| ok(prs_round(5000, vec![one_pr(&repos[i], 1)])))
+                .collect(),
         );
+
+        let fetched = fetch_expecting(&github, &never_fetched).unwrap();
+
+        assert_eq!(fetched.prs.len(), 50);
+        assert_eq!(fetched.failed_repos, ["acme/r50", "acme/r51"]);
+        assert_eq!(fetched.open_counts.len(), 50);
         assert_eq!(github.request_count(), 50);
     }
 
@@ -4974,6 +5006,23 @@ mod tests {
         answer(200, &[], json!({ "data": data, "errors": errors }))
     }
 
+    /// A request GitHub refused whole, with no `data`.
+    fn refused_whole() -> HttpResponse {
+        answer(
+            200,
+            &[],
+            json!({ "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." }] }),
+        )
+    }
+
+    /// `acme/widgets`, asked for alone, with its one PR refused.
+    fn widgets_refused() -> HttpResponse {
+        over_limit(
+            prs_round(5000, vec![refused_repo("acme/widgets")]),
+            vec![refused_path("r0")],
+        )
+    }
+
     /// A repo answered with its one PR refused.
     fn refused_repo(repo: &str) -> Value {
         repo_named(repo, vec![Value::Null], None)
@@ -5006,10 +5055,27 @@ mod tests {
                 vec![refused_path("r0")],
             ),
             ok(prs_round(5000, vec![one_pr("acme/b", 2)])),
-            ok(prs_round(5000, vec![one_pr("acme/d", 4)])),
+            ok(prs_round(
+                5000,
+                vec![repo_named(
+                    "acme/d",
+                    vec![pr_node(json!({
+                        "number": 4,
+                        "title": "Ship the thing",
+                        "viewerDidAuthor": true
+                    }))],
+                    None,
+                )],
+            )),
         ]);
 
         let fetched = fetch_open(&github, &["acme/a", "acme/b", "acme/c", "acme/d"]).unwrap();
+
+        // The viewer's own PR, in a repo first answered blank, is a whole
+        // row in Mine.
+        let own = fetched.prs.iter().find(|pr| pr.number == 4).unwrap();
+        assert_eq!(own.title, "Ship the thing");
+        assert_eq!(own.section, Section::Mine);
 
         let mut synced = rows(&fetched);
         synced.sort();
@@ -5028,11 +5094,7 @@ mod tests {
     #[test]
     fn a_request_refused_with_no_data_at_all_is_split_too() {
         let github = Canned::new(vec![
-            answer(
-                200,
-                &[],
-                json!({ "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." }] }),
-            ),
+            refused_whole(),
             ok(prs_round(5000, vec![one_pr("acme/a", 1)])),
             ok(prs_round(5000, vec![one_pr("acme/b", 2)])),
         ]);
@@ -5048,10 +5110,7 @@ mod tests {
     #[test]
     fn a_repo_refused_on_its_own_is_asked_once_more_in_pages_of_ten() {
         let github = Canned::new(vec![
-            over_limit(
-                prs_round(5000, vec![refused_repo("acme/widgets")]),
-                vec![refused_path("r0")],
-            ),
+            widgets_refused(),
             ok(prs_round(5000, vec![one_pr("acme/widgets", 7)])),
         ]);
 
@@ -5071,15 +5130,9 @@ mod tests {
     /// repos, and no count is reported for the one that failed.
     #[test]
     fn a_repo_refused_even_in_pages_of_ten_fails_without_failing_the_fetch() {
-        let refusal = || {
-            over_limit(
-                prs_round(5000, vec![refused_repo("acme/widgets")]),
-                vec![refused_path("r0")],
-            )
-        };
         let github = Canned::new(vec![
-            refusal(),
-            refusal(),
+            widgets_refused(),
+            widgets_refused(),
             ok(prs_round(4000, vec![one_pr("acme/gadgets", 2)])),
         ]);
 
@@ -5102,12 +5155,6 @@ mod tests {
     /// and drop the rest of its PRs from the list.
     #[test]
     fn a_repo_refused_partway_through_its_pages_contributes_no_rows() {
-        let refusal = || {
-            over_limit(
-                prs_round(5000, vec![refused_repo("acme/widgets")]),
-                vec![refused_path("r0")],
-            )
-        };
         let github = Canned::new(vec![
             ok(prs_round(
                 5000,
@@ -5117,8 +5164,8 @@ mod tests {
                     Some("w1"),
                 )],
             )),
-            refusal(),
-            refusal(),
+            widgets_refused(),
+            widgets_refused(),
         ]);
 
         let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
@@ -5132,32 +5179,72 @@ mod tests {
     #[test]
     fn a_fetch_refused_over_and_over_stops_at_the_request_cap() {
         let repos: Vec<String> = (0..30).map(|i| format!("acme/r{i}")).collect();
-        let names: Vec<&str> = repos.iter().map(String::as_str).collect();
+        let quiet: Vec<(&str, Option<usize>)> =
+            repos.iter().map(|repo| (repo.as_str(), Some(0))).collect();
         // Every request is refused whole, whatever it asks for.
-        let refusal = || {
-            answer(
-                200,
-                &[],
-                json!({ "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." }] }),
-            )
-        };
-        let github = Canned::new((0..50).map(|_| refusal()).collect());
+        let github = Canned::new((0..50).map(|_| refused_whole()).collect());
 
-        let result = fetch_expecting(
-            &github,
-            &names
-                .iter()
-                .map(|name| (*name, Some(0)))
-                .collect::<Vec<_>>(),
-        );
+        let fetched = fetch_expecting(&github, &quiet).unwrap();
+
+        let mut failed = fetched.failed_repos.clone();
+        failed.sort();
+        let mut watched = repos.clone();
+        watched.sort();
+        assert_eq!(failed, watched);
+        assert!(fetched.prs.is_empty());
+        assert_eq!(github.request_count(), 50);
+    }
+
+    /// A quota refusal outranks anything else the answer says: splitting the
+    /// request would only spend more of the quota.
+    #[test]
+    fn a_rate_limit_refusal_is_not_split_and_retried() {
+        let github = Canned::new(vec![answer(
+            200,
+            &[],
+            json!({ "errors": [
+                { "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." },
+                { "type": "RATE_LIMITED", "message": "API rate limit exceeded" }
+            ] }),
+        )]);
+
+        let result = fetch_open(&github, &["acme/a", "acme/b"]);
 
         assert_eq!(
             result.err(),
-            Some(GithubError::Other(
-                "GitHub returned too many pages of pull requests.".into()
-            ))
+            Some(GithubError::RateLimited {
+                reset_epoch_secs: None
+            })
         );
-        assert_eq!(github.request_count(), 50);
+        assert_eq!(github.request_count(), 1);
+    }
+
+    /// The page is short of a PR, so its rows cannot stand for the repo.
+    #[test]
+    fn a_null_pr_node_under_any_other_error_fails_its_repo_too() {
+        let short = || {
+            answer(
+                200,
+                &[],
+                json!({
+                    "data": prs_round(
+                        5000,
+                        vec![repo_named(
+                            "acme/widgets",
+                            vec![pr_node(json!({ "number": 1 })), Value::Null],
+                            None,
+                        )],
+                    ),
+                    "errors": [{ "message": "Something went wrong." }]
+                }),
+            )
+        };
+        let github = Canned::new(vec![short(), short()]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+        assert!(fetched.prs.is_empty());
     }
 
     /// GitHub answers a deleted or newly private repository with a null alias
@@ -5185,20 +5272,21 @@ mod tests {
         assert_eq!(github.request_count(), 1);
     }
 
+    /// Whatever the fetch makes of the repo, the page itself never yields a
+    /// row for a PR GitHub did not answer.
     #[test]
     fn a_null_pr_node_never_becomes_a_row() {
-        let github = Canned::new(vec![ok(prs_round(
-            5000,
-            vec![repo_named(
-                "acme/widgets",
-                vec![Value::Null, pr_node(json!({ "number": 2 }))],
-                None,
-            )],
-        ))]);
+        let page = repo_named(
+            "acme/widgets",
+            vec![Value::Null, pr_node(json!({ "number": 2 }))],
+            None,
+        );
+        let mut rows = Vec::new();
 
-        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+        collect_repo_prs(&page, "khiet", 0, &mut rows);
 
-        assert_eq!(rows(&fetched), vec![("acme/widgets", 2)]);
+        let numbers: Vec<u64> = rows.iter().map(|pr| pr.number).collect();
+        assert_eq!(numbers, [2]);
     }
 
     /// The sync loop plans its next poll around the budget left after the

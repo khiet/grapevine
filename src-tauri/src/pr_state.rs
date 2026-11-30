@@ -83,7 +83,7 @@ pub struct Snapshot {
 
 /// What one sync read of the open PRs.
 pub struct OpenPrs {
-    /// The rows GitHub answered. None is from a repo in `failed_repos`.
+    /// The rows GitHub answered. No row is from a repo in `failed_repos`.
     pub prs: Vec<PullRequest>,
     /// Watched repos GitHub would not serve this sync.
     pub failed_repos: Vec<String>,

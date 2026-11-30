@@ -14,8 +14,8 @@ use crate::{
 
 /// Remaining GraphQL budget under which the loop stops syncing until the
 /// window resets. A sync costs about 7 points per watched repo out of
-/// 5000/hour, so this holds back a sync or two of budget for whatever else
-/// shares the token.
+/// 5000/hour, so this is a small margin left to whatever else shares the
+/// token, not room for another sync.
 const RATE_LIMIT_RESERVE: u64 = 100;
 /// First retry delay after a failed sync; doubles per consecutive failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(15);
@@ -466,7 +466,7 @@ async fn fetch(app: &AppHandle) -> Result<Option<FetchResult>, GithubError> {
     *state.agent_tasks_gate.lock().unwrap() = gate;
     let fetched = fetched?;
     // A repo that failed has no count, so the next sync expects a full page
-    // of it and asks for it alone.
+    // of it and gives it a request with no other open PRs expected in it.
     *state.open_pr_counts.lock().unwrap() = fetched.open_counts;
     Ok(Some(FetchResult {
         open: OpenPrs {
