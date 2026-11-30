@@ -1504,7 +1504,7 @@ pub struct DetailCache {
     /// A fingerprint of the token the details were read with. They hold what
     /// that token's user may see and do, so they answer for no other.
     token_fingerprint: Option<u64>,
-    /// When a sync last started from nothing cached, in epoch secs.
+    /// When the sync that last read every PR's detail began, in epoch secs.
     refreshed_at: Option<u64>,
     /// Detail nodes by PR node id, check detail included, under the repo as
     /// the caller named it.
@@ -1999,9 +1999,10 @@ fn collect_team_requested(data: &Value, out: &mut HashSet<String>) -> Option<Str
 }
 
 /// One PR's head commit with its individual checks, in the shape
-/// [`HEAD_ROLLUP`] gives `commits` plus `contexts`. It is a query of its own because
-/// `isRequired` must be told which PR it is asked about (required checks
-/// follow the base branch), and the detail query cannot bind a number per PR.
+/// [`HEAD_ROLLUP`] gives `commits` plus `contexts`. It is a query of its own
+/// because `isRequired` must be told which PR it is asked about (required
+/// checks follow the base branch), and the detail query cannot bind a number
+/// per PR.
 ///
 /// One page of 100 is all that is read: past that the row says "+ more"
 /// rather than paging a monorepo's checks every poll.
@@ -8935,8 +8936,8 @@ mod tests {
         assert!(!prs[0].checks_running);
     }
 
-    /// The names of the failed checks are worth another try, as they were
-    /// when every sync asked for them.
+    /// GitHub may answer the next time, and until it does the row is short
+    /// of the failed checks' names.
     #[test]
     fn check_detail_github_declined_is_asked_for_again_next_sync() {
         let round = || {
