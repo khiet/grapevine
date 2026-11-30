@@ -888,10 +888,10 @@ impl<T: Transport> Client<'_, T> {
 
         let mut prs = Vec::new();
         for (index, mut repo) in read.into_iter().enumerate() {
-            if without_detail.contains(&index) {
-                failed_repos.push(repo.full);
-                continue;
-            }
+            // A repo short of a PR's detail fails for this sync and gets no
+            // rows, but the details that were read for it are cached like
+            // any other repo's, so the next sync asks only for the rest.
+            let failed = without_detail.contains(&index);
             let mut details = HashMap::new();
             let mut open = 0;
             // A page at a time: a queue estimate counts from when GitHub
@@ -921,18 +921,26 @@ impl<T: Transport> Client<'_, T> {
                         cache.detail(&repo.full, id).cloned()
                     };
                     let Some(detail) = detail else { continue };
-                    // The estimate counts down between syncs without the PR
-                    // changing, so it is always this sync's.
-                    let mut node = detail.clone();
-                    node["mergeQueueEntry"] =
-                        light.get("mergeQueueEntry").cloned().unwrap_or_default();
-                    nodes.push(node);
+                    if !failed {
+                        // The estimate counts down between syncs without the
+                        // PR changing, so it is always this sync's.
+                        let mut node = detail.clone();
+                        node["mergeQueueEntry"] =
+                            light.get("mergeQueueEntry").cloned().unwrap_or_default();
+                        nodes.push(node);
+                    }
                     details.insert(id.to_string(), detail);
                 }
-                repo.header["pullRequests"] = json!({ "nodes": nodes });
-                collect_repo_prs(&repo.header, &viewer, *answered_at, &mut prs);
+                if !failed {
+                    repo.header["pullRequests"] = json!({ "nodes": nodes });
+                    collect_repo_prs(&repo.header, &viewer, *answered_at, &mut prs);
+                }
             }
-            open_counts.insert(repo.full.clone(), open);
+            if failed {
+                failed_repos.push(repo.full.clone());
+            } else {
+                open_counts.insert(repo.full.clone(), open);
+            }
             cache.repos.insert(repo.full, details);
         }
         cache.repos.retain(|repo, _| repos.contains(repo));
@@ -1606,7 +1614,9 @@ impl CarryOver {
     /// sync. A request GitHub refuses for its size is split and retried; a
     /// repo it refuses even alone, or that is still unread once a pass has
     /// sent [`MAX_REQUESTS_PER_PASS`] requests, is reported in `failed_repos`
-    /// and the fetch succeeds without it.
+    /// and the fetch succeeds without it. The details read for a repo that
+    /// fails in the detail pass are cached all the same, so the next fetch
+    /// asks only for the ones it is short of.
     /// Each PR also gets the state of the viewer's Copilot task behind it,
     /// read in one more request that the gate may hold back and that cannot
     /// fail the fetch.
@@ -9340,6 +9350,130 @@ mod tests {
 
         assert!(fetched.prs.is_empty());
         assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+    }
+
+    /// PR `number` of `acme/widgets` as of `updated_at`. PR 1 fails CI, so
+    /// it calls for check detail; the others are settled.
+    fn widget(number: u64, updated_at: &str) -> Value {
+        let commits = ci_commits(if number == 1 { "FAILURE" } else { "SUCCESS" });
+        settled(
+            &format!("PR_{number}"),
+            number,
+            json!({ "updatedAt": updated_at, "commits": commits }),
+        )
+    }
+
+    /// When PRs 1 to 3 of the widgets were last touched, in the sync that
+    /// fills the cache and in the ones after it. PR 4 stands still.
+    const SEEDED: &str = "2026-07-11T00:00:00Z";
+    const TOUCHED: &str = "2026-07-12T00:00:00Z";
+
+    /// The light round of four widgets, PRs 1 to 3 as of `updated_at`.
+    fn four_widgets_round(updated_at: &str) -> HttpResponse {
+        widgets_round(vec![
+            widget(1, updated_at),
+            widget(2, updated_at),
+            widget(3, updated_at),
+            widget(4, SEEDED),
+        ])
+    }
+
+    /// Two syncs of the four widgets, the second up to the end of its detail
+    /// requests. The first reads every detail. By the second PRs 1 to 3 have
+    /// changed, and PR 2 is refused its detail, then refused it alone.
+    fn a_sync_then_one_with_pr_2_refused() -> Vec<HttpResponse> {
+        vec![
+            four_widgets_round(SEEDED),
+            ok(detail_answer((1..=4).map(|n| widget(n, SEEDED)).collect())),
+            failed_checks(),
+            four_widgets_round(TOUCHED),
+            over_limit(
+                detail_answer(vec![widget(1, TOUCHED), Value::Null, widget(3, TOUCHED)]),
+                vec![json!(["nodes", 1])],
+            ),
+            over_limit(detail_answer(vec![Value::Null]), vec![json!(["nodes", 0])]),
+        ]
+    }
+
+    /// What GitHub did answer for a repo that fails is not paid for again
+    /// on every sync until the refusal clears.
+    #[test]
+    fn a_repo_failed_by_one_refused_pr_is_asked_only_for_that_pr_next_sync() {
+        let mut responses = a_sync_then_one_with_pr_2_refused();
+        responses.extend([
+            failed_checks(),
+            four_widgets_round(TOUCHED),
+            ok(detail_answer(vec![widget(2, TOUCHED)])),
+        ]);
+        let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        let failed = sync_on(&github, &mut cache);
+        assert_eq!(asked_ids(&github, 4), json!(["PR_1", "PR_2", "PR_3"]));
+        assert!(failed.prs.is_empty());
+        assert_eq!(failed.failed_repos, ["acme/widgets"]);
+        assert!(!failed.open_counts.contains_key("acme/widgets"));
+
+        let next = sync_on(&github, &mut cache);
+
+        // The light pass and PR 2's detail: PR 1's checks are kept too.
+        assert_eq!(github.request_count(), 9);
+        assert_eq!(asked_ids(&github, 8), json!(["PR_2"]));
+        assert!(next.failed_repos.is_empty());
+        assert_eq!(next.prs.len(), 4);
+        let failing = next.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(failing.failing_checks, vec!["build"]);
+    }
+
+    /// PR 1's detail is kept short of its checks, which is no answer for
+    /// it: the failed repo's cache holds to the rule every repo's does.
+    #[test]
+    fn check_detail_declined_for_a_failed_repo_is_asked_for_again_next_sync() {
+        let mut responses = a_sync_then_one_with_pr_2_refused();
+        responses.extend([
+            answer(
+                200,
+                &[],
+                json!({ "data": null, "errors": [{ "message": "Something went wrong" }] }),
+            ),
+            four_widgets_round(TOUCHED),
+            ok(detail_answer(vec![widget(1, TOUCHED), widget(2, TOUCHED)])),
+            failed_checks(),
+        ]);
+        let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+        sync_on(&github, &mut cache);
+
+        let next = sync_on(&github, &mut cache);
+
+        assert_eq!(asked_ids(&github, 8), json!(["PR_1", "PR_2"]));
+        let failing = next.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(failing.failing_checks, vec!["build"]);
+    }
+
+    /// The repo has failed by then, but a spent quota is no partial read.
+    #[test]
+    fn a_rate_limit_reading_a_failed_repos_check_detail_fails_the_fetch() {
+        let mut responses = a_sync_then_one_with_pr_2_refused();
+        responses.push(answer(403, &[("x-ratelimit-reset", "4600")], json!({})));
+        let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        let fetched = run(github.client().fetch_open_prs(
+            &["acme/widgets".to_string()],
+            &HashMap::new(),
+            &mut cache,
+        ));
+
+        assert!(matches!(
+            fetched,
+            Err(GithubError::RateLimited {
+                reset_epoch_secs: Some(4600)
+            })
+        ));
     }
 
     #[test]
