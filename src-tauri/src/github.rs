@@ -1322,12 +1322,6 @@ fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-/// The epoch a `retry-after` wait ends at; `None` for a wait too long to
-/// be a time at all.
-fn retry_after_deadline(wait_secs: u64, now_epoch_secs: u64) -> Option<u64> {
-    now_epoch_secs.checked_add(wait_secs)
-}
-
 /// When a quota refusal lifts, by the rule GitHub documents for REST and
 /// GraphQL alike. `retry-after` counts seconds from `now_epoch_secs`;
 /// `x-ratelimit-reset` is an absolute epoch that rides every answer, so it
@@ -1335,7 +1329,8 @@ fn retry_after_deadline(wait_secs: u64, now_epoch_secs: u64) -> Option<u64> {
 /// secondary limit without `retry-after` has no known end.
 fn quota_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
     if let Some(wait) = header_u64(headers, "retry-after") {
-        return retry_after_deadline(wait, now_epoch_secs);
+        // `None` for a wait too long to be a time at all.
+        return now_epoch_secs.checked_add(wait);
     }
     if header_u64(headers, "x-ratelimit-remaining") != Some(0) {
         return None;
@@ -8863,12 +8858,12 @@ mod tests {
             ("x-ratelimit-reset", "1500"),
         ];
         let budget_unsaid: &[(&str, &str)] = &[("x-ratelimit-reset", "1500")];
-        for sent in [budget_left, budget_unsaid] {
+        for refusal_headers in [budget_left, budget_unsaid] {
             let github = Canned::new(vec![
                 tasked_round(),
                 answer(
                     403,
-                    sent,
+                    refusal_headers,
                     json!({ "message": "You have exceeded a secondary rate limit." }),
                 ),
                 // Inside the minute: the PRs and nothing else.
@@ -8898,7 +8893,7 @@ mod tests {
     /// `retry-after` is GitHub's word on this answer, so it times the wait
     /// even when the spent primary budget names another reset.
     #[test]
-    fn retry_after_times_the_tasks_wait_over_a_spent_budget_s_reset() {
+    fn retry_after_outranks_the_reset_of_a_spent_budget_for_the_tasks_wait() {
         let github = Canned::new(vec![
             tasked_round(),
             answer(
