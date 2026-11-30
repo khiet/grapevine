@@ -7687,8 +7687,8 @@ mod tests {
         ok(data)
     }
 
-    /// Merges read from beside a quota refusal would pass for the whole
-    /// range, and the sync loop would not back off.
+    /// Carrying on with the `data` would hide the refusal from the sync
+    /// loop, which has to hear of it to back off.
     #[test]
     fn a_rate_limit_refusal_beside_data_fails_the_merged_scan_as_rate_limited() {
         let github = Canned::new(vec![rate_limited_beside(json!({
