@@ -8521,12 +8521,7 @@ mod tests {
         github: &Canned,
         gate: &mut agent_tasks::Gate,
     ) -> Result<FetchedPrs, GithubError> {
-        run(github.client().fetch_open_prs_with_tasks(
-            &["acme/widgets".to_string()],
-            &HashMap::new(),
-            &mut DetailCache::default(),
-            gate,
-        ))
+        fetch_tasked_with(github.client(), gate)
     }
 
     /// A tasks fetch made when the clock reads `now`, for the waits a rate
@@ -8536,7 +8531,14 @@ mod tests {
         now: fn() -> u64,
         gate: &mut agent_tasks::Gate,
     ) -> Result<FetchedPrs, GithubError> {
-        run(github.client_at(now).fetch_open_prs_with_tasks(
+        fetch_tasked_with(github.client_at(now), gate)
+    }
+
+    fn fetch_tasked_with(
+        client: Client<'_, Canned>,
+        gate: &mut agent_tasks::Gate,
+    ) -> Result<FetchedPrs, GithubError> {
+        run(client.fetch_open_prs_with_tasks(
             &["acme/widgets".to_string()],
             &HashMap::new(),
             &mut DetailCache::default(),
