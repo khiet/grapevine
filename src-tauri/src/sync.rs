@@ -14,8 +14,7 @@ use crate::{
 
 /// Remaining GraphQL budget under which the loop stops syncing until the
 /// window resets. A sync costs about 7 points per watched repo out of
-/// 5000/hour, so this is a small margin left to whatever else shares the
-/// token, not room for another sync.
+/// 5000/hour, so this leaves a little to whatever else shares the token.
 const RATE_LIMIT_RESERVE: u64 = 100;
 /// First retry delay after a failed sync; doubles per consecutive failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(15);
@@ -42,9 +41,9 @@ pub struct SyncState {
     /// Whether a sync may ask GitHub for Copilot tasks. Only the sync loop
     /// touches it, one sync at a time.
     agent_tasks_gate: Mutex<agent_tasks::Gate>,
-    /// How many open PRs each watched repo had at the last sync that read
-    /// it, which sizes the next sync's requests. Only the sync loop touches
-    /// it, one sync at a time.
+    /// How many open PRs each watched repo had at the last sync, for the
+    /// repos that sync read. It sizes the next sync's requests. Only the
+    /// sync loop touches it, one sync at a time.
     open_pr_counts: Mutex<HashMap<String, usize>>,
 }
 

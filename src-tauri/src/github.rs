@@ -45,8 +45,8 @@ pub struct RateLimit {
     pub reset_epoch_secs: Option<u64>,
 }
 
-/// PRs per page of one repo. A page costs query points and resource-limit
-/// headroom by its size, used or not; 25 holds most repos' open PRs in one.
+/// PRs per page of one repo. A page costs query points by the size asked
+/// for, not by the PRs it comes back with.
 const PAGE_SIZE: usize = 25;
 /// Open PRs one request may expect across its repos. GitHub caps the work a
 /// single query may use by how much PR data it carries, not by its repo
@@ -1950,8 +1950,8 @@ fn repo_field(
 
 /// Appends one repo's page of PRs to `out`. Returns the cursor to resume
 /// from when the repo has further pages. A null node, which is how GitHub
-/// answers a PR it would not compute, is no PR and makes no row. `answered_at` is when GitHub
-/// answered for the page, in epoch ms.
+/// answers a PR it would not compute, makes no row. `answered_at` is when
+/// GitHub answered for the page, in epoch ms.
 fn collect_repo_prs(
     repo: &Value,
     viewer: &str,
