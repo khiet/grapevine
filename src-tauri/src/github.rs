@@ -9391,6 +9391,29 @@ mod tests {
         assert_eq!(format!("{:?}", second.prs), format!("{:?}", first.prs));
     }
 
+    /// A repo never fetched is expected to fill a request by itself.
+    #[test]
+    fn repos_share_a_request_once_a_fetch_has_counted_their_open_prs() {
+        let widgets = || repo_named("acme/widgets", vec![settled("PR_1", 1, json!({}))], None);
+        let gadgets = || repo_named("acme/gadgets", vec![settled("PR_2", 2, json!({}))], None);
+        let github = Canned::new(vec![
+            ok(prs_round(5000, vec![widgets()])),
+            ok(prs_round(5000, vec![gadgets()])),
+            tasks(vec![]),
+            ok(prs_round(5000, vec![widgets(), gadgets()])),
+            tasks(vec![]),
+        ]);
+        let repos = ["acme/widgets".to_string(), "acme/gadgets".to_string()];
+        let mut carry_over = CarryOver::default();
+        run(carry_over.fetch_through(&github.client(), &repos)).unwrap();
+        assert_eq!(github.request_count(), 2);
+
+        let second = run(carry_over.fetch_through(&github.client(), &repos)).unwrap();
+
+        assert_eq!(github.request_count(), 3);
+        assert_eq!(second.prs.len(), 2);
+    }
+
     #[test]
     fn a_failed_fetch_loses_neither_the_cache_nor_what_the_gate_learned() {
         let round = || widgets_round(vec![settled("PR_1", 1, json!({}))]);
