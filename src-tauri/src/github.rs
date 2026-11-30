@@ -1593,9 +1593,9 @@ impl CarryOver {
     /// and all of them once the cache is [`FULL_REFRESH_SECS`] old. The rows
     /// are the same whatever it holds.
     ///
-    /// Make every fetch of one run of the app through the same `CarryOver`,
-    /// one at a time: a fresh one costs a read of every PR's detail. A fetch
-    /// that fails resets none of it.
+    /// Make every fetch of one run of the app through the same `CarryOver`:
+    /// a fresh one costs a read of every PR's detail. A fetch that fails
+    /// resets none of it.
     ///
     /// In the light pass repos share a request, as aliased `repository`
     /// fields, while the open PRs expected of them (each repo's count at the
