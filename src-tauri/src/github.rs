@@ -571,9 +571,8 @@ impl<T: Transport> Client<'_, T> {
 
     /// [`Client::graphql`] for the requests of [`Client::fetch_open_prs`]: a
     /// quota refusal among the answer's errors fails the request, whether
-    /// or not `data` came with it. Past this, a null in `data` is never the
-    /// quota's doing, so the fetch may read it as vanished or as refused
-    /// for size, and ask again, without spending a quota that is gone.
+    /// or not `data` came with it. A null the fetch then finds in `data`
+    /// was not left by a spent quota, so asking again for it is safe.
     async fn graphql_within_quota(
         &self,
         query: &str,
