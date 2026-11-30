@@ -48,16 +48,22 @@ pub struct RateLimit {
 /// PRs per page of one repo. A page costs query points by the size asked
 /// for, not by the PRs it comes back with.
 const PAGE_SIZE: usize = 25;
-/// Open PRs one request may expect across its repos. GitHub caps the work a
-/// single query may use by how much PR data it carries, not by its repo
-/// count, and refuses the PRs of a query past the cap.
+/// Open PRs one request may expect across its repos, and PRs one request may
+/// ask the detail of. GitHub caps the work a single query may use by how
+/// much PR data it carries, not by its repo count, and refuses the PRs of a
+/// query past the cap.
 const MAX_PRS_PER_REQUEST: usize = 25;
+/// How long cached detail may answer for PRs whose light fields stand still.
+/// Some changes move none of those fields (the viewer's subscription, whether
+/// they can update the branch, an edit to the base branch's rules), so past
+/// this a sync reads every PR's detail again.
+const FULL_REFRESH_SECS: u64 = 600;
 /// Page size for the one retry of a repo GitHub refused even on its own.
 const REFUSED_PAGE_SIZE: usize = 10;
-/// Requests one fetch of the open PRs may send, counting pagination, splits
-/// and retries, so no answer GitHub gives can keep a sync spinning. The
-/// repos still unread at the cap fail for that sync.
-const MAX_REQUESTS_PER_SYNC: usize = 50;
+/// Requests each pass of a fetch of the open PRs may send, counting
+/// pagination, splits and retries, so no answer GitHub gives can keep a sync
+/// spinning. The repos still unread at the cap fail for that sync.
+const MAX_REQUESTS_PER_PASS: usize = 50;
 /// The `type` of the error GitHub puts on each node it would not compute
 /// because the query went past its resource limit.
 const RESOURCE_LIMITS_EXCEEDED: &str = "RESOURCE_LIMITS_EXCEEDED";
@@ -632,17 +638,22 @@ impl<T: Transport> Client<'_, T> {
         &self,
         repos: &[String],
         expected: &HashMap<String, usize>,
+        cache: &mut DetailCache,
     ) -> Result<FetchedPrs, GithubError> {
+        let now = (self.now_epoch_secs)();
+        cache.begin(self.token, now);
         let mut queue = plan_requests(repos, expected);
         let searched_repos: Vec<String> = queue
             .iter()
             .flatten()
             .map(|repo| format!("{}/{}", repo.owner, repo.name))
             .collect();
-        let mut prs = Vec::new();
+        // Repos whose light pass reached its last page, in that order.
+        let mut read: Vec<RepoFetch> = Vec::new();
         let mut failed_repos = Vec::new();
         let mut open_counts = HashMap::new();
         let mut rate_limit = None;
+        let mut viewer = String::new();
         let mut viewer_id = None;
         // The team-request search rides along with the repo requests, from
         // the first one on. Outer `Some` while it has a page left to ask
@@ -654,8 +665,10 @@ impl<T: Transport> Client<'_, T> {
         // Whether the repo pages still ask if Copilot can be assigned.
         let mut ask_actors = true;
 
-        // One request at a time, never in parallel: GitHub asks for that, and
-        // counts concurrent requests against a secondary limit.
+        // The light pass: every open PR of every repo, with only the fields
+        // that tell whether it changed. One request at a time, never in
+        // parallel: GitHub asks for that, and counts concurrent requests
+        // against a secondary limit.
         let mut requests = 0;
         loop {
             let request = match queue.pop_front() {
@@ -667,7 +680,7 @@ impl<T: Transport> Client<'_, T> {
             // Out of requests: the repos not read to their last page fail
             // for this sync, and the ones that were stand. Their counts let
             // the next sync fit them in fewer requests and get further.
-            if requests == MAX_REQUESTS_PER_SYNC {
+            if requests == MAX_REQUESTS_PER_PASS {
                 let unread = request.into_iter().chain(queue.drain(..).flatten());
                 failed_repos.extend(unread.map(|repo| repo.full));
                 break;
@@ -747,11 +760,9 @@ impl<T: Transport> Client<'_, T> {
             if let Some(limit) = collect_rate_limit(&data) {
                 rate_limit = Some(limit);
             }
-            let viewer = data
-                .pointer("/viewer/login")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            if let Some(login) = data.pointer("/viewer/login").and_then(Value::as_str) {
+                viewer = login.to_string();
+            }
             viewer_id = data
                 .pointer("/viewer/databaseId")
                 .and_then(Value::as_u64)
@@ -786,17 +797,17 @@ impl<T: Transport> Client<'_, T> {
                     open_counts.insert(repo.full, 0);
                     continue;
                 };
-                self.add_check_detail(answer, &repo.owner, &repo.name, &mut rate_limit)
-                    .await?;
-                match collect_repo_prs(answer, &viewer, answered_at, &mut repo.rows) {
+                let cursor = next_cursor(answer);
+                if let Some(Value::Array(nodes)) = answer.pointer_mut("/pullRequests/nodes") {
+                    repo.pages.push((answered_at, std::mem::take(nodes)));
+                }
+                repo.header = answer.take();
+                match cursor {
                     Some(cursor) => {
                         repo.cursor = Some(cursor);
                         unfinished.push(repo);
                     }
-                    None => {
-                        open_counts.insert(repo.full, repo.rows.len());
-                        prs.append(&mut repo.rows);
-                    }
+                    None => read.push(repo),
                 }
             }
             // A further page is a full page to expect, so each goes alone.
@@ -805,6 +816,127 @@ impl<T: Transport> Client<'_, T> {
             }
             retry_refused(refused, single_repo, &mut queue, &mut failed_repos);
         }
+
+        // The detail pass: only the PRs the cache cannot answer for, at most
+        // `MAX_PRS_PER_REQUEST` to a request, under a request cap of its own.
+        let mut wanted: Vec<(usize, String)> = Vec::new();
+        for (index, repo) in read.iter().enumerate() {
+            for light in repo.pages.iter().flat_map(|(_, page)| page) {
+                if let Some(id) = light.get("id").and_then(Value::as_str) {
+                    if !cache.answers_for(&repo.full, id, light) {
+                        wanted.push((index, id.to_string()));
+                    }
+                }
+            }
+        }
+        let wanted_ids: HashSet<String> = wanted.iter().map(|(_, id)| id.clone()).collect();
+        let mut detail_queue: VecDeque<Vec<(usize, String)>> = wanted
+            .chunks(MAX_PRS_PER_REQUEST)
+            .map(<[(usize, String)]>::to_vec)
+            .collect();
+        let mut fresh: HashMap<String, Value> = HashMap::new();
+        // Indexes into `read` of the repos a PR's detail could not be had for.
+        let mut without_detail: HashSet<usize> = HashSet::new();
+        let mut requests = 0;
+        while let Some(request) = detail_queue.pop_front() {
+            if requests == MAX_REQUESTS_PER_PASS {
+                let unread = request.into_iter().chain(detail_queue.drain(..).flatten());
+                without_detail.extend(unread.map(|(index, _)| index));
+                break;
+            }
+            requests += 1;
+            let ids: Vec<&str> = request.iter().map(|(_, id)| id.as_str()).collect();
+            let response = self.graphql(&detail_query(), json!({ "ids": ids })).await?;
+            let errored = !response.errors.is_empty();
+            let over_limit = response
+                .errors
+                .iter()
+                .any(|e| e.kind.as_deref() == Some(RESOURCE_LIMITS_EXCEEDED));
+            let Some(mut data) = response.data else {
+                let error = error_from_graphql(response.errors);
+                if !over_limit || matches!(error, GithubError::RateLimited { .. }) {
+                    return Err(error);
+                }
+                let single_pr = request.len() == 1;
+                retry_refused_detail(request, single_pr, &mut detail_queue, &mut without_detail);
+                continue;
+            };
+            if let Some(limit) = collect_rate_limit(&data) {
+                rate_limit = Some(limit);
+            }
+            let mut refused = Vec::new();
+            let single_pr = request.len() == 1;
+            for (i, (index, id)) in request.into_iter().enumerate() {
+                let node = data
+                    .pointer_mut(&format!("/nodes/{i}"))
+                    .map(Value::take)
+                    .filter(|node| node.get("id").is_some_and(|v| !v.is_null()));
+                match node {
+                    Some(node) => {
+                        fresh.insert(id, node);
+                    }
+                    // GitHub answers null for a PR it would not compute, with
+                    // an error saying so. As in the light pass, a null beside
+                    // any error is read as a refusal.
+                    None if errored => refused.push((index, id)),
+                    // Gone since the light pass: it has no row.
+                    None => {}
+                }
+            }
+            retry_refused_detail(refused, single_pr, &mut detail_queue, &mut without_detail);
+        }
+
+        let mut prs = Vec::new();
+        for (index, mut repo) in read.into_iter().enumerate() {
+            if without_detail.contains(&index) {
+                failed_repos.push(repo.full);
+                continue;
+            }
+            let mut details = HashMap::new();
+            let mut open = 0;
+            // A page at a time: a queue estimate counts from when GitHub
+            // answered the page it came on.
+            for (answered_at, page) in &repo.pages {
+                let mut nodes = Vec::new();
+                for light in page {
+                    open += 1;
+                    let Some(id) = light.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let detail = if wanted_ids.contains(id) {
+                        match fresh.remove(id) {
+                            Some(mut detail) => {
+                                self.add_check_detail(
+                                    &mut detail,
+                                    &repo.owner,
+                                    &repo.name,
+                                    &mut rate_limit,
+                                )
+                                .await?;
+                                Some(detail)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        cache.detail(&repo.full, id).cloned()
+                    };
+                    let Some(detail) = detail else { continue };
+                    // The estimate counts down between syncs without the PR
+                    // changing, so it is always this sync's.
+                    let mut node = detail.clone();
+                    node["mergeQueueEntry"] =
+                        light.get("mergeQueueEntry").cloned().unwrap_or_default();
+                    nodes.push(node);
+                    details.insert(id.to_string(), detail);
+                }
+                repo.header["pullRequests"] = json!({ "nodes": nodes });
+                collect_repo_prs(&repo.header, &viewer, *answered_at, &mut prs);
+            }
+            open_counts.insert(repo.full.clone(), open);
+            cache.repos.insert(repo.full, details);
+        }
+        cache.repos.retain(|repo, _| repos.contains(repo));
+        cache.refreshed_at.get_or_insert(now);
 
         for pr in &mut prs {
             pr.team_review_requested =
@@ -837,9 +969,10 @@ impl<T: Transport> Client<'_, T> {
         &self,
         repos: &[String],
         expected: &HashMap<String, usize>,
+        cache: &mut DetailCache,
         gate: &mut agent_tasks::Gate,
     ) -> Result<FetchedPrs, GithubError> {
-        let mut fetched = self.fetch_open_prs(repos, expected).await?;
+        let mut fetched = self.fetch_open_prs(repos, expected, cache).await?;
         // Without the viewer's id no task can be told to be theirs.
         if let Some(viewer_id) = fetched.viewer_id {
             match self.agent_tasks(gate).await {
@@ -898,59 +1031,53 @@ impl<T: Transport> Client<'_, T> {
         agent_tasks::parse(&response.body).ok_or_else(|| "unexpected response".to_string())
     }
 
-    /// Completes one repo's page of PR nodes in place: each PR whose rollup
-    /// leaves a question (see [`needs_check_detail`]) gets its head commit
-    /// replaced by one that also lists the individual checks, so everything
-    /// reading the node afterwards sees them as if the page had carried them.
-    /// One query per such PR; this is the sync's only cost that grows with
-    /// how many PRs are red or running.
+    /// Completes a PR's detail node in place: where its rollup leaves a
+    /// question (see [`needs_check_detail`]) the head commit is replaced by
+    /// one that also lists the individual checks, so everything reading the
+    /// node afterwards sees them as if the detail had carried them. One
+    /// query per such PR.
     ///
     /// The whole `commits` field is replaced, rollup state included, so the
     /// state and the checks always describe the same commit even when a push
     /// landed between the two queries.
     ///
-    /// A query GitHub declines leaves the node as the page gave it, and the
-    /// rollup state answers alone (see [`checks_for`]). Running out of quota
-    /// is the exception and fails the fetch like any other request would.
+    /// A query GitHub declines leaves the node as it came, and the rollup
+    /// state answers alone (see [`checks_for`]). Running out of quota is the
+    /// exception and fails the fetch like any other request would.
     async fn add_check_detail(
         &self,
-        repo: &mut Value,
+        node: &mut Value,
         owner: &str,
         name: &str,
         rate_limit: &mut Option<RateLimit>,
     ) -> Result<(), GithubError> {
-        let nodes = repo
-            .pointer_mut("/pullRequests/nodes")
-            .and_then(Value::as_array_mut);
-        for node in nodes.into_iter().flatten() {
-            if !needs_check_detail(node) {
-                continue;
+        if !needs_check_detail(node) {
+            return Ok(());
+        }
+        let Some(number) = node.get("number").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        let response = self
+            .graphql(
+                CHECK_DETAIL_QUERY,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let Some(mut detail) = response.data else {
+            let error = error_from_graphql(response.errors);
+            if matches!(error, GithubError::RateLimited { .. }) {
+                return Err(error);
             }
-            let Some(number) = node.get("number").and_then(Value::as_u64) else {
-                continue;
-            };
-            let response = self
-                .graphql(
-                    CHECK_DETAIL_QUERY,
-                    json!({ "owner": owner, "name": name, "number": number }),
-                )
-                .await?;
-            let Some(mut detail) = response.data else {
-                let error = error_from_graphql(response.errors);
-                if matches!(error, GithubError::RateLimited { .. }) {
-                    return Err(error);
-                }
-                continue;
-            };
-            if let Some(limit) = collect_rate_limit(&detail) {
-                *rate_limit = Some(limit);
-            }
-            if let Some(commits) = detail
-                .pointer_mut("/repository/pullRequest/commits")
-                .filter(|c| !c.is_null())
-            {
-                node["commits"] = commits.take();
-            }
+            return Ok(());
+        };
+        if let Some(limit) = collect_rate_limit(&detail) {
+            *rate_limit = Some(limit);
+        }
+        if let Some(commits) = detail
+            .pointer_mut("/repository/pullRequest/commits")
+            .filter(|c| !c.is_null())
+        {
+            node["commits"] = commits.take();
         }
         Ok(())
     }
@@ -1336,6 +1463,95 @@ fn collect_affiliated_page(data: &Value, out: &mut Vec<String>) -> Option<String
         .map(String::from)
 }
 
+/// Where a light node says what a cached detail node also says. A PR whose
+/// values here all match its cached detail has not changed in any way the
+/// light pass can see. `updatedAt` does not move on a CI result, a
+/// mergeability verdict or a queue move, so each of those is here for its
+/// own sake. One check finishing can leave the rollup state where it was,
+/// which is what the check counts are for. The queue's estimate is left out:
+/// it counts down by itself, and a row takes it from the light pass every
+/// sync.
+const CHANGE_SIGNALS: [&str; 9] = [
+    "/updatedAt",
+    "/headRefOid",
+    "/isDraft",
+    "/mergeable",
+    "/mergeStateStatus",
+    "/reviewDecision",
+    "/mergeQueueEntry/position",
+    "/commits/nodes/0/commit/statusCheckRollup/state",
+    "/commits/nodes/0/commit/statusCheckRollup/counts",
+];
+
+/// A PR's head commit as the light pass and the detail query both ask for
+/// it: the rollup's verdict, and how many of its checks are in each state.
+/// The counts are under an alias because `contexts` on a node means the
+/// individual checks are there (see [`checks_for`]).
+const HEAD_ROLLUP: &str = "\
+commits(last: 1) { nodes { commit { statusCheckRollup { \
+  state \
+  counts: contexts(last: 1) { \
+    checkRunCountsByState { state count } \
+    statusContextCountsByState { state count } \
+  } \
+} } } }";
+
+/// The detail last read for each open PR, so a sync asks GitHub only for the
+/// PRs that changed. Lives in memory for one run of the app; `Default` is the
+/// empty cache, which has every PR's detail read.
+#[derive(Default)]
+pub struct DetailCache {
+    /// A fingerprint of the token the details were read with. They hold what
+    /// that token's user may see and do, so they answer for no other.
+    token_fingerprint: Option<u64>,
+    /// When the sync that last read every PR's detail began, in epoch secs.
+    refreshed_at: Option<u64>,
+    /// Detail nodes by PR node id, check detail included, under the repo as
+    /// the caller named it.
+    repos: HashMap<String, HashMap<String, Value>>,
+}
+
+impl DetailCache {
+    /// Forgets every detail when none may answer for this sync: `token` is
+    /// not the one they were read with, or the full refresh is due.
+    fn begin(&mut self, token: &str, now_epoch_secs: u64) {
+        let token = agent_tasks::fingerprint(token);
+        let due = self
+            .refreshed_at
+            .is_none_or(|at| now_epoch_secs.saturating_sub(at) >= FULL_REFRESH_SECS);
+        if due || self.token_fingerprint != Some(token) {
+            *self = DetailCache {
+                token_fingerprint: Some(token),
+                ..DetailCache::default()
+            };
+        }
+    }
+
+    fn detail(&self, repo: &str, id: &str) -> Option<&Value> {
+        self.repos.get(repo)?.get(id)
+    }
+
+    /// Whether the cached detail of the PR still describes it, going by this
+    /// sync's `light` node. Never while it lacks check detail it calls for:
+    /// GitHub declined that query, and the next sync asks again.
+    fn answers_for(&self, repo: &str, id: &str, light: &Value) -> bool {
+        let Some(detail) = self.detail(repo, id) else {
+            return false;
+        };
+        let signal = |node: &'_ Value, pointer: &str| -> Option<Value> {
+            node.pointer(pointer).filter(|v| !v.is_null()).cloned()
+        };
+        let lacks_checks = needs_check_detail(detail)
+            && detail
+                .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts")
+                .is_none_or(Value::is_null);
+        !lacks_checks
+            && CHANGE_SIGNALS
+                .iter()
+                .all(|pointer| signal(light, pointer) == signal(detail, pointer))
+    }
+}
+
 /// A completed PR fetch plus the rate-limit budget GitHub reported with it.
 pub struct FetchedPrs {
     /// Holds no row of a repo in `failed_repos`.
@@ -1354,14 +1570,22 @@ pub struct FetchedPrs {
 }
 
 /// Fetches open PRs for every `owner/name` in `repos` and classifies each into
-/// its popover section. Repos share a request, as aliased `repository`
-/// fields, while the open PRs `expected` of them (each repo's count at the
-/// last fetch; a repo missing from it counts as a full page) stay within
-/// [`MAX_PRS_PER_REQUEST`]. Requests go out one at a time.
+/// its popover section, in two passes. The light pass reads, for every open
+/// PR, only the fields that tell whether it changed. The detail pass reads
+/// everything else a row is built from, and only for the PRs `cache` cannot
+/// answer for: new ones, changed ones, and all of them once the cache is
+/// [`FULL_REFRESH_SECS`] old. Hand the same `cache` to every fetch; the rows
+/// are the same whatever it holds.
+///
+/// In the light pass repos share a request, as aliased `repository` fields,
+/// while the open PRs `expected` of them (each repo's count at the last
+/// fetch; a repo missing from it counts as a full page) stay within
+/// [`MAX_PRS_PER_REQUEST`]; a detail request asks for at most as many PRs.
+/// Requests go out one at a time.
 /// Vanished or inaccessible repos are skipped rather than failing the sync.
 /// A request GitHub refuses for its size is split and retried; a repo it
-/// refuses even alone, or that is still unread once the fetch has sent
-/// [`MAX_REQUESTS_PER_SYNC`] requests, is reported in `failed_repos` and the
+/// refuses even alone, or that is still unread once a pass has sent
+/// [`MAX_REQUESTS_PER_PASS`] requests, is reported in `failed_repos` and the
 /// fetch succeeds without it.
 /// Each PR also gets the state of the viewer's Copilot task behind it, read
 /// in one more request that `gate` may hold back and that cannot fail the
@@ -1370,10 +1594,11 @@ pub async fn fetch_open_prs(
     token: &str,
     repos: &[String],
     expected: &HashMap<String, usize>,
+    cache: &mut DetailCache,
     gate: &mut agent_tasks::Gate,
 ) -> Result<FetchedPrs, GithubError> {
     Client::live(token)
-        .fetch_open_prs_with_tasks(repos, expected, gate)
+        .fetch_open_prs_with_tasks(repos, expected, cache, gate)
         .await
 }
 
@@ -1773,10 +1998,11 @@ fn collect_team_requested(data: &Value, out: &mut HashSet<String>) -> Option<Str
         .map(String::from)
 }
 
-/// One PR's head commit with its individual checks, in the shape the paged
-/// query gives `commits` plus `contexts`. It is a query of its own because
-/// `isRequired` must be told which PR it is asked about (required checks
-/// follow the base branch), and the paged query cannot bind a number per row.
+/// One PR's head commit with its individual checks, in the shape
+/// [`HEAD_ROLLUP`] gives `commits` plus `contexts`. It is a query of its own
+/// because `isRequired` must be told which PR it is asked about (required
+/// checks follow the base branch), and the detail query cannot bind a number
+/// per PR.
 ///
 /// One page of 100 is all that is read: past that the row says "+ more"
 /// rather than paging a monorepo's checks every poll.
@@ -1791,6 +2017,10 @@ query($owner: String!, $name: String!, $number: Int!) { \
     pullRequest(number: $number) { \
       commits(last: 1) { nodes { commit { statusCheckRollup { \
         state \
+        counts: contexts(last: 1) { \
+          checkRunCountsByState { state count } \
+          statusContextCountsByState { state count } \
+        } \
         contexts(first: 100) { \
           pageInfo { hasNextPage } \
           nodes { \
@@ -1812,9 +2042,12 @@ struct RepoFetch {
     /// Where the next page starts; `None` for the first.
     cursor: Option<String>,
     page_size: usize,
-    /// Rows of the pages read so far. They count only once the last page is
-    /// in, so a repo refused partway contributes none.
-    rows: Vec<PullRequest>,
+    /// The light nodes of each page read so far, with when GitHub answered
+    /// it, in epoch ms. They count only once the last page is in, so a repo
+    /// refused partway contributes none.
+    pages: Vec<(u64, Vec<Value>)>,
+    /// The repo's own fields, as the page read last answered them.
+    header: Value,
 }
 
 /// Groups `repos` into requests, in order, so that no request expects more
@@ -1835,7 +2068,8 @@ fn plan_requests(repos: &[String], expected: &HashMap<String, usize>) -> VecDequ
             name: name.to_string(),
             cursor: None,
             page_size: PAGE_SIZE,
-            rows: Vec::new(),
+            pages: Vec::new(),
+            header: Value::Null,
         };
         let expects = expected.get(full).copied().unwrap_or(PAGE_SIZE);
         match (requests.back_mut(), room) {
@@ -1857,18 +2091,13 @@ fn plan_requests(repos: &[String], expected: &HashMap<String, usize>) -> VecDequ
 /// `single_repo` says the refused request held one repo; that repo gets one
 /// try at [`REFUSED_PAGE_SIZE`], and refused at that too it joins `failed`.
 fn retry_refused(
-    mut refused: Vec<RepoFetch>,
+    refused: Vec<RepoFetch>,
     single_repo: bool,
     queue: &mut VecDeque<Vec<RepoFetch>>,
     failed: &mut Vec<String>,
 ) {
     if !single_repo {
-        let second = refused.split_off(refused.len().div_ceil(2));
-        for half in [second, refused] {
-            if !half.is_empty() {
-                queue.push_front(half);
-            }
-        }
+        requeue_in_halves(refused, queue);
         return;
     }
     for mut repo in refused {
@@ -1881,14 +2110,43 @@ fn retry_refused(
     }
 }
 
+/// Queues another try at the PRs GitHub would not compute the detail of, in
+/// two halves, so repeated refusals end at one PR per request. `single_pr`
+/// says the refused request asked for one PR; refused even alone, it puts
+/// its repo, by index, in `without_detail`.
+fn retry_refused_detail(
+    refused: Vec<(usize, String)>,
+    single_pr: bool,
+    queue: &mut VecDeque<Vec<(usize, String)>>,
+    without_detail: &mut HashSet<usize>,
+) {
+    if single_pr {
+        without_detail.extend(refused.into_iter().map(|(index, _)| index));
+        return;
+    }
+    requeue_in_halves(refused, queue);
+}
+
+/// Puts `items` at the front of `queue` as two requests, in order; one when
+/// there is a single item, none when there are none.
+fn requeue_in_halves<T>(mut items: Vec<T>, queue: &mut VecDeque<Vec<T>>) {
+    let second = items.split_off(items.len().div_ceil(2));
+    for half in [second, items] {
+        if !half.is_empty() {
+            queue.push_front(half);
+        }
+    }
+}
+
 /// Whether a repo's page holds a PR GitHub answered as null.
 fn has_null_pr_node(repo: &Value) -> bool {
     list(repo, "/pullRequests/nodes").iter().any(Value::is_null)
 }
 
-/// One repo's page of open PRs. `copilot` adds the question of whether
-/// Copilot's cloud agent can be assigned in the repo; it is asked on every
-/// page, since each page's rows are built from that page alone.
+/// One repo's page of the light pass: the repo's own fields, and of each
+/// open PR only what [`CHANGE_SIGNALS`] compares plus the queue's estimate.
+/// `copilot` adds the question of whether Copilot's cloud agent can be
+/// assigned in the repo.
 fn repo_field(
     alias: &str,
     owner: &str,
@@ -1919,27 +2177,9 @@ fn repo_field(
                         orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ \
              pageInfo {{ hasNextPage endCursor }} \
              nodes {{ \
-               id fullDatabaseId number title url createdAt updatedAt viewerDidAuthor \
-               viewerSubscription \
-               isCrossRepository isDraft mergeable mergeStateStatus reviewDecision \
-               headRefOid baseRefName isMergeQueueEnabled \
-               viewerCanUpdateBranch viewerCanEnableAutoMerge viewerCanDisableAutoMerge \
-               viewerLatestReview {{ state }} \
+               id updatedAt headRefOid isDraft mergeable mergeStateStatus reviewDecision \
                mergeQueueEntry {{ position estimatedTimeToMerge }} \
-               autoMergeRequest {{ enabledAt }} \
-               author {{ __typename login avatarUrl }} \
-               assignees(first: {ASSIGNEE_PAGE}) {{ nodes {{ login }} }} \
-               commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} \
-               reviewRequests(first: 50) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} }} }} }} \
-               reviewThreads(last: 10) {{ nodes {{ isResolved }} }} \
-               baseRef {{ \
-                 refUpdateRule {{ requiresConversationResolution }} \
-                 rules(first: {BASE_RULE_PAGE}) {{ nodes {{ type parameters {{ \
-                   ... on PullRequestParameters {{ requiredReviewThreadResolution }} }} }} }} \
-               }} \
-               comments(last: {COMMENT_PAGE}) {{ nodes {{ createdAt author {{ __typename login }} }} }} \
-               reviews(last: {REVIEW_PAGE}) {{ nodes {{ state submittedAt author {{ __typename login }} \
-                 comments(last: {REVIEW_COMMENT_PAGE}) {{ nodes {{ createdAt author {{ __typename login }} }} }} }} }} \
+               {HEAD_ROLLUP} \
              }} \
            }} \
          }} ",
@@ -1948,16 +2188,56 @@ fn repo_field(
     )
 }
 
-/// Appends one repo's page of PRs to `out`. Returns the cursor to resume
-/// from when the repo has further pages. A null node, which is how GitHub
-/// answers a PR it would not compute, makes no row. `answered_at` is when
-/// GitHub answered for the page, in epoch ms.
-fn collect_repo_prs(
-    repo: &Value,
-    viewer: &str,
-    answered_at: u64,
-    out: &mut Vec<PullRequest>,
-) -> Option<String> {
+/// The detail of the PRs with the node ids in `$ids`: everything a row is
+/// built from. It repeats the light fields, so a detail node says by itself
+/// what the next light pass is compared against. An id that is no longer a
+/// PR answers an empty object or null.
+fn detail_query() -> String {
+    format!(
+        "query($ids: [ID!]!) {{ \
+           rateLimit {{ remaining resetAt }} \
+           nodes(ids: $ids) {{ ... on PullRequest {{ \
+             id fullDatabaseId number title url createdAt updatedAt viewerDidAuthor \
+             viewerSubscription \
+             isCrossRepository isDraft mergeable mergeStateStatus reviewDecision \
+             headRefOid baseRefName isMergeQueueEnabled \
+             viewerCanUpdateBranch viewerCanEnableAutoMerge viewerCanDisableAutoMerge \
+             viewerLatestReview {{ state }} \
+             mergeQueueEntry {{ position estimatedTimeToMerge }} \
+             autoMergeRequest {{ enabledAt }} \
+             author {{ __typename login avatarUrl }} \
+             assignees(first: {ASSIGNEE_PAGE}) {{ nodes {{ login }} }} \
+             {HEAD_ROLLUP} \
+             reviewRequests(first: 50) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} }} }} }} \
+             reviewThreads(last: 10) {{ nodes {{ isResolved }} }} \
+             baseRef {{ \
+               refUpdateRule {{ requiresConversationResolution }} \
+               rules(first: {BASE_RULE_PAGE}) {{ nodes {{ type parameters {{ \
+                 ... on PullRequestParameters {{ requiredReviewThreadResolution }} }} }} }} \
+             }} \
+             comments(last: {COMMENT_PAGE}) {{ nodes {{ createdAt author {{ __typename login }} }} }} \
+             reviews(last: {REVIEW_PAGE}) {{ nodes {{ state submittedAt author {{ __typename login }} \
+               comments(last: {REVIEW_COMMENT_PAGE}) {{ nodes {{ createdAt author {{ __typename login }} }} }} }} }} \
+           }} }} \
+         }}"
+    )
+}
+
+/// The cursor of a repo's next page of PRs; `None` on its last.
+fn next_cursor(repo: &Value) -> Option<String> {
+    let page = repo.pointer("/pullRequests/pageInfo")?;
+    if page.get("hasNextPage").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    page.get("endCursor")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+/// Appends a row to `out` for each PR node of `repo`, read with the repo's
+/// own fields. The nodes are detail nodes; a null one makes no row.
+/// `answered_at` is when GitHub answered their queue estimates, in epoch ms.
+fn collect_repo_prs(repo: &Value, viewer: &str, answered_at: u64, out: &mut Vec<PullRequest>) {
     let repo_name = repo
         .pointer("/nameWithOwner")
         .and_then(Value::as_str)
@@ -2120,13 +2400,6 @@ fn collect_repo_prs(
             bot_activity: activity.bot,
         });
     }
-    let page = repo.pointer("/pullRequests/pageInfo")?;
-    if page.get("hasNextPage").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    page.get("endCursor")
-        .and_then(Value::as_str)
-        .map(String::from)
 }
 
 /// Whether Copilot's cloud agent can be assigned in the repo, which is how
@@ -2887,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_rows_and_reports_no_cursor_on_the_last_page() {
+    fn collects_a_row_for_each_pr_node() {
         let repo = json!({
             "nameWithOwner": "acme/widgets",
             "pullRequests": {
@@ -2895,9 +3168,9 @@ mod tests {
                 "nodes": [pr_node(json!({}))]
             }
         });
+        assert_eq!(next_cursor(&repo), None);
         let mut out = Vec::new();
-        let cursor = collect_repo_prs(&repo, "khiet", SYNCED_AT, &mut out);
-        assert_eq!(cursor, None);
+        collect_repo_prs(&repo, "khiet", SYNCED_AT, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].repo, "acme/widgets");
         assert_eq!(out[0].number, 7);
@@ -2916,11 +3189,7 @@ mod tests {
                 "nodes": []
             }
         });
-        let mut out = Vec::new();
-        assert_eq!(
-            collect_repo_prs(&repo, "khiet", SYNCED_AT, &mut out),
-            Some("abc".to_string())
-        );
+        assert_eq!(next_cursor(&repo), Some("abc".to_string()));
     }
 
     #[test]
@@ -3086,8 +3355,8 @@ mod tests {
     }
 
     #[test]
-    fn the_paged_query_asks_whether_the_base_branch_requires_thread_resolution() {
-        let query = repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true);
+    fn the_detail_query_asks_whether_the_base_branch_requires_thread_resolution() {
+        let query = detail_query();
         assert!(query.contains("refUpdateRule { requiresConversationResolution }"));
         assert!(query.contains("... on PullRequestParameters { requiredReviewThreadResolution }"));
     }
@@ -3601,7 +3870,7 @@ mod tests {
         assert!(!row(ready_node(json!({ "isDraft": true }))).ready_to_merge);
     }
 
-    /// The viewer's own PR, as the paged query returns one with nothing
+    /// The viewer's own PR, as the detail query returns one with nothing
     /// decided yet.
     fn mine_node(overrides: Value) -> Value {
         with(
@@ -3785,9 +4054,8 @@ mod tests {
     }
 
     #[test]
-    fn the_paged_query_asks_for_the_viewers_latest_review() {
-        assert!(repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true)
-            .contains("viewerLatestReview { state }"));
+    fn the_detail_query_asks_for_the_viewers_latest_review() {
+        assert!(detail_query().contains("viewerLatestReview { state }"));
     }
 
     #[test]
@@ -4412,10 +4680,23 @@ mod tests {
     /// response and records the payload it was sent. Like GitHub, it answers
     /// the query it was asked (see [`keep_asked`]), so a field or window
     /// dropped from a query changes the answer and fails the test reading it.
+    ///
+    /// A canned open-PR round states each PR in full, and like GitHub the
+    /// fake still holds what the light pass did not ask for: a detail
+    /// request is answered from the PRs of the rounds served so far, by node
+    /// id, without using up a canned response. It is recorded apart from the
+    /// other payloads (see [`Canned::detail_ids`]). A PR stated without an
+    /// `id` is given one.
     struct Canned {
         responses: std::sync::Mutex<std::collections::VecDeque<Result<HttpResponse, GithubError>>>,
         payloads: std::sync::Mutex<Vec<Value>>,
         gets: std::sync::Mutex<Vec<Get>>,
+        /// Every PR served in an open-PR round, in full, by node id.
+        prs: std::sync::Mutex<HashMap<String, Value>>,
+        detail_payloads: std::sync::Mutex<Vec<Value>>,
+        /// Whether detail requests take the next canned response like any
+        /// other request, for the tests about what GitHub answers them.
+        scripted_detail: bool,
     }
 
     /// One REST read asked for: its URL and the headers sent with it.
@@ -4433,6 +4714,57 @@ mod tests {
                 responses: std::sync::Mutex::new(responses.into()),
                 payloads: std::sync::Mutex::new(Vec::new()),
                 gets: std::sync::Mutex::new(Vec::new()),
+                prs: std::sync::Mutex::new(HashMap::new()),
+                detail_payloads: std::sync::Mutex::new(Vec::new()),
+                scripted_detail: false,
+            }
+        }
+
+        /// Like [`Canned::new`], with the detail requests answered from
+        /// `responses` too, in the order they are sent.
+        fn scripting_detail(responses: Vec<HttpResponse>) -> Self {
+            Canned {
+                scripted_detail: true,
+                ..Self::new(responses)
+            }
+        }
+
+        /// The PR node ids each detail request answered from the rounds
+        /// asked for, in the order sent.
+        fn detail_ids(&self) -> Vec<Vec<String>> {
+            self.detail_payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|payload| serde_json::from_value(payload["variables"]["ids"].clone()).unwrap())
+                .collect()
+        }
+
+        /// Keeps the PRs of an open-PR round for the detail requests to come.
+        fn remember_prs(&self, data: &mut Value) {
+            let mut prs = self.prs.lock().unwrap();
+            for repo in data
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|d| d.values_mut())
+            {
+                let name = repo
+                    .get("nameWithOwner")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let nodes = repo
+                    .pointer_mut("/pullRequests/nodes")
+                    .and_then(Value::as_array_mut);
+                for (i, node) in nodes.into_iter().flatten().enumerate() {
+                    if !node.is_object() {
+                        continue;
+                    }
+                    if node.get("id").is_none() {
+                        node["id"] = json!(format!("{name}#{}@{i}", node["number"]));
+                    }
+                    prs.insert(node["id"].as_str().unwrap().to_string(), node.clone());
+                }
             }
         }
 
@@ -4449,6 +4781,8 @@ mod tests {
             }
         }
 
+        /// How many requests took a canned response: every one but the
+        /// detail requests the fake answered by itself.
         fn request_count(&self) -> usize {
             self.payloads.lock().unwrap().len()
         }
@@ -4467,6 +4801,20 @@ mod tests {
 
     impl Transport for Canned {
         async fn post(&self, _token: &str, payload: &Value) -> Result<HttpResponse, GithubError> {
+            let query = payload["query"].as_str().unwrap();
+            if query.contains("nodes(ids:") && !self.scripted_detail {
+                let prs = self.prs.lock().unwrap();
+                let nodes: Vec<Value> = payload["variables"]["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| prs.get(id.as_str().unwrap()).cloned().unwrap_or_default())
+                    .collect();
+                let mut data = json!({ "nodes": nodes });
+                keep_asked(&mut data, &parse_query(query));
+                self.detail_payloads.lock().unwrap().push(payload.clone());
+                return Ok(ok(data));
+            }
             let mut response = self
                 .responses
                 .lock()
@@ -4475,7 +4823,8 @@ mod tests {
                 .expect("a request beyond the canned responses")?;
             if let Ok(mut body) = serde_json::from_str::<Value>(&response.body) {
                 if let Some(data) = body.get_mut("data") {
-                    keep_asked(data, &parse_query(payload["query"].as_str().unwrap()));
+                    self.remember_prs(data);
+                    keep_asked(data, &parse_query(query));
                 }
                 response.body = body.to_string();
             }
@@ -4715,7 +5064,9 @@ mod tests {
         // Each repo had one open PR at the last fetch, so they share a
         // request.
         let expected = repos.iter().map(|repo| (repo.clone(), 1)).collect();
-        run(github.client().fetch_open_prs(&repos, &expected))
+        run(github
+            .client()
+            .fetch_open_prs(&repos, &expected, &mut DetailCache::default()))
     }
 
     /// A fetch of `repos`, each with the open PR count the last fetch saw;
@@ -4729,7 +5080,9 @@ mod tests {
             .iter()
             .filter_map(|(repo, count)| Some((repo.to_string(), (*count)?)))
             .collect();
-        run(github.client().fetch_open_prs(&names, &expected))
+        run(github
+            .client()
+            .fetch_open_prs(&names, &expected, &mut DetailCache::default()))
     }
 
     /// (repo, number) of each fetched PR, in the order returned.
@@ -5610,11 +5963,11 @@ mod tests {
         assert_eq!(prs[0].failing_checks, Vec::<String>::new());
     }
 
-    /// A push can land between the page and the follow-up. The row then
+    /// A push can land between the detail and the follow-up. The row then
     /// describes the newer commit throughout, not the old verdict beside
     /// the new checks.
     #[test]
-    fn check_detail_for_a_newer_commit_replaces_the_pages_verdict() {
+    fn check_detail_for_a_newer_commit_replaces_the_details_verdict() {
         let github = Canned::new(vec![
             widgets_round(vec![pr_node(json!({ "commits": ci_commits("FAILURE") }))]),
             ok(checks_answer(
@@ -5675,7 +6028,7 @@ mod tests {
         );
     }
 
-    /// Auto-merge rides the paged query, so the row shows it only if that
+    /// Auto-merge rides the detail query, so the row shows it only if that
     /// query asks.
     #[test]
     fn a_fetched_row_carries_armed_auto_merge() {
@@ -8012,6 +8365,7 @@ mod tests {
         run(github.client().fetch_open_prs_with_tasks(
             &["acme/widgets".to_string()],
             &HashMap::new(),
+            &mut DetailCache::default(),
             gate,
         ))
     }
@@ -8219,6 +8573,7 @@ mod tests {
             let fetched = run(other_token.fetch_open_prs_with_tasks(
                 &["acme/widgets".to_string()],
                 &HashMap::new(),
+                &mut DetailCache::default(),
                 &mut gate,
             ))
             .unwrap();
@@ -8253,6 +8608,7 @@ mod tests {
                 run(github.client_at(now).fetch_open_prs_with_tasks(
                     &["acme/widgets".to_string()],
                     &HashMap::new(),
+                    &mut DetailCache::default(),
                     gate,
                 ))
             };
@@ -8281,6 +8637,7 @@ mod tests {
             run(github.client_at(now).fetch_open_prs_with_tasks(
                 &["acme/widgets".to_string()],
                 &HashMap::new(),
+                &mut DetailCache::default(),
                 gate,
             ))
         };
@@ -8323,6 +8680,7 @@ mod tests {
             run(github.client_at(now).fetch_open_prs_with_tasks(
                 &["acme/widgets".to_string()],
                 &HashMap::new(),
+                &mut DetailCache::default(),
                 gate,
             ))
         };
@@ -8353,6 +8711,7 @@ mod tests {
             run(client.fetch_open_prs_with_tasks(
                 &["acme/widgets".to_string()],
                 &HashMap::new(),
+                &mut DetailCache::default(),
                 &mut gate,
             ))
         };
@@ -8381,5 +8740,602 @@ mod tests {
 
         assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Working));
         assert_eq!(fetched.prs[0].turn, Some(Turn::Yours));
+    }
+
+    // A run of syncs sharing one `DetailCache`: what each asks GitHub for,
+    // and that the rows never depend on what the cache held.
+
+    /// One sync of acme/widgets through `client`, on `cache`.
+    fn sync_through(client: Client<'_, Canned>, cache: &mut DetailCache) -> FetchedPrs {
+        run(client.fetch_open_prs(&["acme/widgets".to_string()], &HashMap::new(), cache)).unwrap()
+    }
+
+    /// [`sync_through`] the fake's default client.
+    fn sync_on(github: &Canned, cache: &mut DetailCache) -> FetchedPrs {
+        sync_through(github.client(), cache)
+    }
+
+    /// An open PR with nothing in motion: mergeable, CI passed, not queued.
+    fn settled(id: &str, number: u64, overrides: Value) -> Value {
+        let node = pr_node(json!({
+            "id": id,
+            "number": number,
+            "headRefOid": "abc123",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": null,
+            "mergeQueueEntry": null,
+            "commits": ci_commits("SUCCESS"),
+        }));
+        with(node, overrides)
+    }
+
+    /// Every check of the head commit finished, one required check failed.
+    fn failed_checks() -> HttpResponse {
+        ok(checks_answer(
+            4999,
+            checked_commits(
+                "FAILURE",
+                vec![check_run("build", Some("FAILURE"), true)],
+                false,
+            ),
+        ))
+    }
+
+    #[test]
+    fn a_sync_where_nothing_changed_sends_only_the_light_pass() {
+        let round = || {
+            widgets_round(vec![
+                settled("PR_1", 1, json!({})),
+                settled("PR_2", 2, json!({ "commits": ci_commits("FAILURE") })),
+            ])
+        };
+        let github = Canned::new(vec![round(), failed_checks(), round()]);
+        let mut cache = DetailCache::default();
+
+        let first = sync_on(&github, &mut cache);
+        assert_eq!(github.detail_ids(), vec![vec!["PR_1", "PR_2"]]);
+        assert_eq!(github.request_count(), 2);
+
+        let second = sync_on(&github, &mut cache);
+
+        // One more request, the light pass: no detail, no check detail.
+        assert_eq!(github.request_count(), 3);
+        assert_eq!(github.detail_ids().len(), 1);
+        assert!(!github.query(2).contains("comments("));
+        assert_eq!(format!("{:?}", second.prs), format!("{:?}", first.prs));
+        assert_eq!(second.prs[1].failing_checks, vec!["build"]);
+    }
+
+    /// `updatedAt` moves on a comment or a review and on nothing CI or
+    /// GitHub's merge machinery does, so each of those has its own signal.
+    #[test]
+    fn a_pr_that_changed_gets_its_detail_again_and_the_others_do_not() {
+        let changes = [
+            (
+                "a comment or review",
+                json!({ "updatedAt": "2026-07-12T00:00:00Z" }),
+            ),
+            ("a push", json!({ "headRefOid": "def456" })),
+            (
+                "a check result",
+                json!({ "commits": ci_commits("FAILURE") }),
+            ),
+            ("mergeability", json!({ "mergeable": "CONFLICTING" })),
+            ("the merge state", json!({ "mergeStateStatus": "BEHIND" })),
+            (
+                "the review decision",
+                json!({ "reviewDecision": "APPROVED" }),
+            ),
+            (
+                "the queue",
+                json!({ "mergeQueueEntry": { "position": 2, "estimatedTimeToMerge": null } }),
+            ),
+            ("draft", json!({ "isDraft": true })),
+        ];
+        for (what, change) in changes {
+            let github = Canned::new(vec![
+                widgets_round(vec![
+                    settled("PR_1", 1, json!({})),
+                    settled("PR_2", 2, json!({})),
+                ]),
+                widgets_round(vec![
+                    settled("PR_1", 1, change),
+                    settled("PR_2", 2, json!({})),
+                ]),
+                // Taken only by the PR whose checks now fail.
+                failed_checks(),
+            ]);
+            let mut cache = DetailCache::default();
+            sync_on(&github, &mut cache);
+
+            sync_on(&github, &mut cache);
+
+            assert_eq!(
+                github.detail_ids(),
+                vec![vec!["PR_1", "PR_2"], vec!["PR_1"]],
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_pr_shows_what_its_new_detail_says() {
+        let github = Canned::new(vec![
+            widgets_round(vec![settled("PR_1", 1, json!({}))]),
+            widgets_round(vec![settled(
+                "PR_1",
+                1,
+                json!({ "commits": ci_commits("FAILURE") }),
+            )]),
+            failed_checks(),
+        ]);
+        let mut cache = DetailCache::default();
+        assert!(sync_on(&github, &mut cache).prs[0]
+            .blocked_reasons
+            .is_empty());
+
+        let prs = sync_on(&github, &mut cache).prs;
+
+        assert_eq!(prs[0].blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(prs[0].failing_checks, vec!["build"]);
+    }
+
+    /// A required check finishing beside an optional one that already
+    /// failed leaves the rollup at `FAILURE`. The counts of checks by state
+    /// are what say it happened.
+    #[test]
+    fn a_check_finishing_under_an_unchanged_rollup_gets_the_detail_again() {
+        let counts = |running: u64, passed: u64| {
+            json!({ "checkRunCountsByState": [
+                { "state": "FAILURE", "count": 1 },
+                { "state": "IN_PROGRESS", "count": running },
+                { "state": "SUCCESS", "count": passed },
+            ] })
+        };
+        let counted = |mut commits: Value, counts: Value| {
+            commits["nodes"][0]["commit"]["statusCheckRollup"]["counts"] = counts;
+            commits
+        };
+        let round = |counts: Value| {
+            widgets_round(vec![settled(
+                "PR_1",
+                1,
+                json!({ "commits": counted(ci_commits("FAILURE"), counts) }),
+            )])
+        };
+        let checks = |required: Option<&str>, counts: Value| {
+            let commits = checked_commits(
+                "FAILURE",
+                vec![
+                    check_run("lint-optional", Some("FAILURE"), false),
+                    check_run("build", required, true),
+                ],
+                false,
+            );
+            ok(checks_answer(4999, counted(commits, counts)))
+        };
+        let github = Canned::new(vec![
+            round(counts(1, 0)),
+            checks(None, counts(1, 0)),
+            round(counts(1, 0)),
+            round(counts(0, 1)),
+            checks(Some("SUCCESS"), counts(0, 1)),
+        ]);
+        let mut cache = DetailCache::default();
+        assert!(sync_on(&github, &mut cache).prs[0].checks_running);
+
+        // Still running: nothing moved, so nothing is read.
+        assert!(sync_on(&github, &mut cache).prs[0].checks_running);
+        assert_eq!(github.detail_ids().len(), 1);
+
+        let prs = sync_on(&github, &mut cache).prs;
+
+        assert_eq!(github.detail_ids().len(), 2);
+        assert!(!prs[0].checks_running);
+    }
+
+    /// GitHub may answer the next time, and until it does the row is short
+    /// of the failed checks' names.
+    #[test]
+    fn check_detail_github_declined_is_asked_for_again_next_sync() {
+        let round = || {
+            widgets_round(vec![settled(
+                "PR_1",
+                1,
+                json!({ "commits": ci_commits("FAILURE") }),
+            )])
+        };
+        let github = Canned::new(vec![
+            round(),
+            answer(
+                200,
+                &[],
+                json!({ "data": null, "errors": [{ "message": "Something went wrong" }] }),
+            ),
+            round(),
+            failed_checks(),
+        ]);
+        let mut cache = DetailCache::default();
+        assert!(sync_on(&github, &mut cache).prs[0]
+            .failing_checks
+            .is_empty());
+
+        let prs = sync_on(&github, &mut cache).prs;
+
+        assert_eq!(prs[0].failing_checks, vec!["build"]);
+    }
+
+    /// Which team a request names is the search's to say, every sync, so
+    /// the mark does not wait for the PR's detail to be read again.
+    #[test]
+    fn a_cached_pr_takes_its_team_request_from_this_syncs_search() {
+        let round = |hits: &[(&str, u64)]| {
+            ok(with_search(
+                prs_round(
+                    5000,
+                    vec![repo_named(
+                        "acme/widgets",
+                        vec![settled(
+                            "PR_1",
+                            1,
+                            json!({ "reviewRequests": team_request() }),
+                        )],
+                        None,
+                    )],
+                ),
+                hits,
+                None,
+            ))
+        };
+        let github = Canned::new(vec![round(&[]), round(&[("acme/widgets", 1)])]);
+        let mut cache = DetailCache::default();
+        assert!(!sync_on(&github, &mut cache).prs[0].team_review_requested);
+
+        let prs = sync_on(&github, &mut cache).prs;
+
+        assert_eq!(github.detail_ids().len(), 1);
+        assert!(prs[0].team_review_requested);
+    }
+
+    /// The viewer's subscription moves no light field. The cache answers
+    /// for it for ten minutes, and then every PR's detail is read again.
+    #[test]
+    fn every_ten_minutes_a_sync_reads_all_detail_again() {
+        let round = |subscription: &str| {
+            widgets_round(vec![
+                settled("PR_1", 1, json!({ "viewerSubscription": subscription })),
+                settled("PR_2", 2, json!({})),
+            ])
+        };
+        let github = Canned::new(vec![
+            round("UNSUBSCRIBED"),
+            round("SUBSCRIBED"),
+            round("SUBSCRIBED"),
+            round("SUBSCRIBED"),
+        ]);
+        let mut cache = DetailCache::default();
+        sync_through(github.client_at(|| 1_000), &mut cache);
+
+        let before = sync_through(github.client_at(|| 1_599), &mut cache);
+        assert_eq!(github.detail_ids().len(), 1);
+        assert_eq!(before.prs[0].section, Section::All);
+
+        let after = sync_through(github.client_at(|| 1_600), &mut cache);
+        assert_eq!(
+            github.detail_ids(),
+            vec![vec!["PR_1", "PR_2"], vec!["PR_1", "PR_2"]]
+        );
+        assert_eq!(after.prs[0].section, Section::Participated);
+
+        // The ten minutes count from that refresh.
+        sync_through(github.client_at(|| 2_199), &mut cache);
+        assert_eq!(github.detail_ids().len(), 2);
+    }
+
+    /// Detail holds what the token's user may see and do.
+    #[test]
+    fn another_token_reads_all_detail_again() {
+        let round = || widgets_round(vec![settled("PR_1", 1, json!({}))]);
+        let github = Canned::new(vec![round(), round()]);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        let other = Client {
+            transport: &github,
+            token: "another token",
+            now_epoch_secs: || 1_000,
+        };
+        sync_through(other, &mut cache);
+
+        assert_eq!(github.detail_ids(), vec![vec!["PR_1"], vec!["PR_1"]]);
+    }
+
+    /// The second sync finds a PR commented on, a new PR with failing
+    /// checks and a PR gone, among PRs that stand still. Its rows are those
+    /// of a fetch that reads the same answers with nothing cached.
+    #[test]
+    fn rows_built_from_the_cache_are_the_rows_of_a_full_fetch() {
+        let comments = |times: &[&str]| {
+            let nodes: Vec<Value> = times
+                .iter()
+                .map(|at| json!({ "createdAt": at, "author": { "__typename": "User", "login": "someone" } }))
+                .collect();
+            json!({ "nodes": nodes })
+        };
+        let quiet = || {
+            settled(
+                "PR_1",
+                1,
+                json!({
+                    "updatedAt": "2026-07-11T03:00:00Z",
+                    "viewerDidAuthor": true,
+                    "reviewDecision": "APPROVED",
+                    "comments": comments(&["2026-07-11T03:00:00Z"]),
+                }),
+            )
+        };
+        let failing = || {
+            settled(
+                "PR_2",
+                2,
+                json!({
+                    "updatedAt": "2026-07-11T02:00:00Z",
+                    "viewerDidAuthor": true,
+                    "commits": ci_commits("FAILURE"),
+                }),
+            )
+        };
+        let queued = || {
+            settled(
+                "PR_5",
+                5,
+                json!({
+                    "updatedAt": "2026-07-11T01:00:00Z",
+                    "mergeQueueEntry": { "position": 1, "estimatedTimeToMerge": null },
+                }),
+            )
+        };
+        let talked_about = |updated: &str, times: &[&str]| {
+            settled(
+                "PR_3",
+                3,
+                json!({
+                    "updatedAt": updated,
+                    "viewerSubscription": "SUBSCRIBED",
+                    "comments": comments(times),
+                }),
+            )
+        };
+        let earlier = widgets_round(vec![
+            quiet(),
+            failing(),
+            queued(),
+            talked_about("2026-07-11T00:30:00Z", &["2026-07-11T00:30:00Z"]),
+            settled("PR_6", 6, json!({ "updatedAt": "2026-07-11T00:00:00Z" })),
+        ]);
+        let now = || {
+            widgets_round(vec![
+                talked_about(
+                    "2026-07-12T09:00:00Z",
+                    &["2026-07-11T00:30:00Z", "2026-07-12T09:00:00Z"],
+                ),
+                settled(
+                    "PR_4",
+                    4,
+                    json!({
+                        "updatedAt": "2026-07-12T08:00:00Z",
+                        "commits": ci_commits("FAILURE"),
+                    }),
+                ),
+                quiet(),
+                failing(),
+                queued(),
+            ])
+        };
+
+        let warm = Canned::new(vec![earlier, failed_checks(), now(), failed_checks()]);
+        let mut cache = DetailCache::default();
+        sync_on(&warm, &mut cache);
+        let from_cache = sync_on(&warm, &mut cache);
+        assert_eq!(
+            warm.detail_ids()[1],
+            vec!["PR_3", "PR_4"],
+            "only the changed and the new PR are read"
+        );
+
+        let cold = Canned::new(vec![now(), failed_checks(), failed_checks()]);
+        let full = sync_on(&cold, &mut DetailCache::default());
+
+        assert_eq!(full.prs.len(), 5);
+        assert_eq!(format!("{:?}", from_cache.prs), format!("{:?}", full.prs));
+        assert_eq!(from_cache.open_counts, full.open_counts);
+    }
+
+    /// The estimate counts down while the PR stands still, so it is no
+    /// reason to read the detail again, and the row has this sync's.
+    #[test]
+    fn a_queued_pr_takes_its_estimate_from_the_light_pass() {
+        let round = |seconds: u64| {
+            widgets_round(vec![settled(
+                "PR_1",
+                1,
+                json!({ "mergeQueueEntry": { "position": 1, "estimatedTimeToMerge": seconds } }),
+            )])
+        };
+        let github = Canned::new(vec![round(600), round(120)]);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        let earliest = crate::sync::now_epoch_ms() + 120_000;
+        let prs = sync_on(&github, &mut cache).prs;
+        let latest = crate::sync::now_epoch_ms() + 120_000;
+
+        assert_eq!(github.detail_ids().len(), 1);
+        assert_eq!(prs[0].merge_queue_position, Some(1));
+        let eta = prs[0].merge_queue_eta.unwrap();
+        assert!((earliest..=latest).contains(&eta));
+    }
+
+    #[test]
+    fn no_detail_request_asks_for_more_than_twenty_five_prs() {
+        let repo = |name: &str, numbers: std::ops::Range<u64>| {
+            repo_named(
+                name,
+                numbers.map(|n| pr_node(json!({ "number": n }))).collect(),
+                None,
+            )
+        };
+        let github = Canned::new(vec![ok(prs_round(
+            5000,
+            vec![
+                repo("acme/a", 0..20),
+                repo("acme/b", 20..40),
+                repo("acme/c", 40..60),
+            ],
+        ))]);
+
+        let fetched = fetch_open(&github, &["acme/a", "acme/b", "acme/c"]).unwrap();
+
+        assert_eq!(fetched.prs.len(), 60);
+        let sizes: Vec<usize> = github.detail_ids().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [25, 25, 10]);
+    }
+
+    /// The `data` answering a detail request, a node per id asked for.
+    fn detail_answer(nodes: Vec<Value>) -> Value {
+        json!({
+            "rateLimit": { "remaining": 4990, "resetAt": "1970-01-01T01:00:00Z" },
+            "nodes": nodes
+        })
+    }
+
+    fn asked_ids(github: &Canned, index: usize) -> Value {
+        github.variables(index)["ids"].clone()
+    }
+
+    #[test]
+    fn prs_refused_their_detail_are_asked_again_in_smaller_requests() {
+        let pr = |n: u64| settled(&format!("PR_{n}"), n, json!({}));
+        let github = Canned::scripting_detail(vec![
+            widgets_round(vec![pr(1), pr(2), pr(3), pr(4)]),
+            over_limit(
+                detail_answer(vec![pr(1), Value::Null, pr(3), Value::Null]),
+                vec![json!(["nodes", 1]), json!(["nodes", 3])],
+            ),
+            ok(detail_answer(vec![pr(2)])),
+            ok(detail_answer(vec![pr(4)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(
+            asked_ids(&github, 1),
+            json!(["PR_1", "PR_2", "PR_3", "PR_4"])
+        );
+        assert_eq!(asked_ids(&github, 2), json!(["PR_2"]));
+        assert_eq!(asked_ids(&github, 3), json!(["PR_4"]));
+        assert_eq!(fetched.prs.len(), 4);
+        assert!(fetched.failed_repos.is_empty());
+        // The budget the sync loop plans around is the one reported last.
+        assert_eq!(fetched.rate_limit.unwrap().remaining, 4990);
+    }
+
+    #[test]
+    fn a_detail_request_refused_whole_is_split() {
+        let pr = |n: u64| settled(&format!("PR_{n}"), n, json!({}));
+        let github = Canned::scripting_detail(vec![
+            widgets_round(vec![pr(1), pr(2)]),
+            refused_whole(),
+            ok(detail_answer(vec![pr(1)])),
+            ok(detail_answer(vec![pr(2)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(fetched.prs.len(), 2);
+        assert_eq!(github.request_count(), 4);
+    }
+
+    /// A repo short of one PR's detail would show an incomplete list, so it
+    /// fails for the sync instead. The other repos stand.
+    #[test]
+    fn a_pr_refused_its_detail_even_alone_fails_its_repo() {
+        let widget = || settled("PR_1", 1, json!({}));
+        let gadget = || settled("PR_2", 2, json!({}));
+        let github = Canned::scripting_detail(vec![
+            ok(prs_round(
+                5000,
+                vec![
+                    repo_named("acme/widgets", vec![widget()], None),
+                    repo_named("acme/gadgets", vec![gadget()], None),
+                ],
+            )),
+            over_limit(
+                detail_answer(vec![Value::Null, gadget()]),
+                vec![json!(["nodes", 0])],
+            ),
+            over_limit(detail_answer(vec![Value::Null]), vec![json!(["nodes", 0])]),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets", "acme/gadgets"]).unwrap();
+
+        assert_eq!(rows(&fetched), vec![("acme/gadgets", 2)]);
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+        assert!(!fetched.open_counts.contains_key("acme/widgets"));
+    }
+
+    /// A null beside an error is a PR GitHub would not compute, not one
+    /// that is gone, so its repo is not shown short of it.
+    #[test]
+    fn a_pr_whose_detail_errored_fails_its_repo() {
+        let github = Canned::scripting_detail(vec![
+            widgets_round(vec![settled("PR_1", 1, json!({}))]),
+            answer(
+                200,
+                &[],
+                json!({
+                    "data": detail_answer(vec![Value::Null]),
+                    "errors": [{ "message": "Something went wrong", "path": ["nodes", 0] }]
+                }),
+            ),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert!(fetched.prs.is_empty());
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+    }
+
+    #[test]
+    fn a_pr_gone_between_the_passes_has_no_row() {
+        let pr = |n: u64| settled(&format!("PR_{n}"), n, json!({}));
+        let github = Canned::scripting_detail(vec![
+            widgets_round(vec![pr(1), pr(2)]),
+            ok(detail_answer(vec![pr(1), Value::Null])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(rows(&fetched), vec![("acme/widgets", 1)]);
+        assert!(fetched.failed_repos.is_empty());
+    }
+
+    #[test]
+    fn a_rate_limit_in_the_detail_pass_fails_the_fetch() {
+        let github = Canned::scripting_detail(vec![
+            widgets_round(vec![settled("PR_1", 1, json!({}))]),
+            answer(403, &[("x-ratelimit-reset", "4600")], json!({})),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]);
+
+        assert!(matches!(
+            fetched,
+            Err(GithubError::RateLimited {
+                reset_epoch_secs: Some(4600)
+            })
+        ));
     }
 }
