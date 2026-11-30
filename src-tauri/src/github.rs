@@ -8529,6 +8529,21 @@ mod tests {
         ))
     }
 
+    /// A tasks fetch made when the clock reads `now`, for the waits a rate
+    /// limit sets.
+    fn fetch_tasked_at(
+        github: &Canned,
+        now: fn() -> u64,
+        gate: &mut agent_tasks::Gate,
+    ) -> Result<FetchedPrs, GithubError> {
+        run(github.client_at(now).fetch_open_prs_with_tasks(
+            &["acme/widgets".to_string()],
+            &HashMap::new(),
+            &mut DetailCache::default(),
+            gate,
+        ))
+    }
+
     /// The one PR of a sync that read `listed` as the viewer's tasks.
     fn fetch_tasked(listed: Vec<Value>) -> PullRequest {
         let github = Canned::new(vec![tasked_round(), tasks(listed)]);
@@ -8763,20 +8778,12 @@ mod tests {
                 tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
             ]);
             let mut gate = agent_tasks::Gate::default();
-            let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-                run(github.client_at(now).fetch_open_prs_with_tasks(
-                    &["acme/widgets".to_string()],
-                    &HashMap::new(),
-                    &mut DetailCache::default(),
-                    gate,
-                ))
-            };
 
-            assert_untouched(fetch_at(|| 1_000, &mut gate));
-            assert_untouched(fetch_at(|| 1_499, &mut gate));
+            assert_untouched(fetch_tasked_at(&github, || 1_000, &mut gate));
+            assert_untouched(fetch_tasked_at(&github, || 1_499, &mut gate));
             assert_eq!(github.gets.lock().unwrap().len(), 1);
 
-            let fetched = fetch_at(|| 1_500, &mut gate).unwrap();
+            let fetched = fetch_tasked_at(&github, || 1_500, &mut gate).unwrap();
             assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
         }
     }
@@ -8792,19 +8799,11 @@ mod tests {
             tasks(vec![]),
         ]);
         let mut gate = agent_tasks::Gate::default();
-        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github.client_at(now).fetch_open_prs_with_tasks(
-                &["acme/widgets".to_string()],
-                &HashMap::new(),
-                &mut DetailCache::default(),
-                gate,
-            ))
-        };
 
-        assert_untouched(fetch_at(|| 1_000, &mut gate));
-        assert_untouched(fetch_at(|| 1_059, &mut gate));
+        assert_untouched(fetch_tasked_at(&github, || 1_000, &mut gate));
+        assert_untouched(fetch_tasked_at(&github, || 1_059, &mut gate));
         assert_eq!(github.gets.lock().unwrap().len(), 1);
-        assert_untouched(fetch_at(|| 1_060, &mut gate));
+        assert_untouched(fetch_tasked_at(&github, || 1_060, &mut gate));
         assert_eq!(github.gets.lock().unwrap().len(), 2);
     }
 
@@ -8835,17 +8834,9 @@ mod tests {
             tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
         ]);
         let mut gate = agent_tasks::Gate::default();
-        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github.client_at(now).fetch_open_prs_with_tasks(
-                &["acme/widgets".to_string()],
-                &HashMap::new(),
-                &mut DetailCache::default(),
-                gate,
-            ))
-        };
 
-        assert_untouched(fetch_at(|| 1_000, &mut gate));
-        let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
+        assert_untouched(fetch_tasked_at(&github, || 1_000, &mut gate));
+        let fetched = fetch_tasked_at(&github, || 1_060, &mut gate).unwrap();
         assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
     }
 
@@ -8872,20 +8863,12 @@ mod tests {
                 tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
             ]);
             let mut gate = agent_tasks::Gate::default();
-            let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-                run(github.client_at(now).fetch_open_prs_with_tasks(
-                    &["acme/widgets".to_string()],
-                    &HashMap::new(),
-                    &mut DetailCache::default(),
-                    gate,
-                ))
-            };
 
-            assert_untouched(fetch_at(|| 1_000, &mut gate));
-            assert_untouched(fetch_at(|| 1_059, &mut gate));
+            assert_untouched(fetch_tasked_at(&github, || 1_000, &mut gate));
+            assert_untouched(fetch_tasked_at(&github, || 1_059, &mut gate));
             assert_eq!(github.gets.lock().unwrap().len(), 1);
 
-            let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
+            let fetched = fetch_tasked_at(&github, || 1_060, &mut gate).unwrap();
             assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
         }
     }
@@ -8910,20 +8893,12 @@ mod tests {
             tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
         ]);
         let mut gate = agent_tasks::Gate::default();
-        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github.client_at(now).fetch_open_prs_with_tasks(
-                &["acme/widgets".to_string()],
-                &HashMap::new(),
-                &mut DetailCache::default(),
-                gate,
-            ))
-        };
 
-        assert_untouched(fetch_at(|| 1_000, &mut gate));
-        assert_untouched(fetch_at(|| 1_099, &mut gate));
+        assert_untouched(fetch_tasked_at(&github, || 1_000, &mut gate));
+        assert_untouched(fetch_tasked_at(&github, || 1_099, &mut gate));
         assert_eq!(github.gets.lock().unwrap().len(), 1);
 
-        let fetched = fetch_at(|| 1_100, &mut gate).unwrap();
+        let fetched = fetch_tasked_at(&github, || 1_100, &mut gate).unwrap();
         assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
     }
 
