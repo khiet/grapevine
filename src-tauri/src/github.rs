@@ -1560,46 +1560,80 @@ pub struct FetchedPrs {
     /// them.
     pub failed_repos: Vec<String>,
     /// How many open PRs each repo read to its last page has, keyed as the
-    /// caller named it; zero for a repo that has vanished. Feed it to the
-    /// next fetch as `expected`.
-    pub open_counts: HashMap<String, usize>,
+    /// caller named it; zero for a repo that has vanished. What the next
+    /// fetch expects of each.
+    open_counts: HashMap<String, usize>,
     pub rate_limit: Option<RateLimit>,
     /// The viewer's database id, which is how a Copilot task names its
     /// creator. `None` when no request answered it.
     pub viewer_id: Option<u64>,
 }
 
-/// Fetches open PRs for every `owner/name` in `repos` and classifies each into
-/// its popover section, in two passes. The light pass reads, for every open
-/// PR, only the fields that tell whether it changed. The detail pass reads
-/// everything else a row is built from, and only for the PRs `cache` cannot
-/// answer for: new ones, changed ones, and all of them once the cache is
-/// [`FULL_REFRESH_SECS`] old. Hand the same `cache` to every fetch; the rows
-/// are the same whatever it holds.
-///
-/// In the light pass repos share a request, as aliased `repository` fields,
-/// while the open PRs `expected` of them (each repo's count at the last
-/// fetch; a repo missing from it counts as a full page) stay within
-/// [`MAX_PRS_PER_REQUEST`]; a detail request asks for at most as many PRs.
-/// Requests go out one at a time.
-/// Vanished or inaccessible repos are skipped rather than failing the sync.
-/// A request GitHub refuses for its size is split and retried; a repo it
-/// refuses even alone, or that is still unread once a pass has sent
-/// [`MAX_REQUESTS_PER_PASS`] requests, is reported in `failed_repos` and the
-/// fetch succeeds without it.
-/// Each PR also gets the state of the viewer's Copilot task behind it, read
-/// in one more request that `gate` may hold back and that cannot fail the
-/// fetch.
-pub async fn fetch_open_prs(
-    token: &str,
-    repos: &[String],
-    expected: &HashMap<String, usize>,
-    cache: &mut DetailCache,
-    gate: &mut agent_tasks::Gate,
-) -> Result<FetchedPrs, GithubError> {
-    Client::live(token)
-        .fetch_open_prs_with_tasks(repos, expected, cache, gate)
-        .await
+/// What a fetch of the open PRs leaves for the next one: the detail it read,
+/// whether the tasks call may be made, and how many open PRs each repo had.
+/// Lives in memory for one run of the app; `Default` is the first fetch's,
+/// which reads every PR's detail.
+#[derive(Default)]
+pub struct CarryOver {
+    detail_cache: DetailCache,
+    agent_tasks_gate: agent_tasks::Gate,
+    /// How many open PRs each watched repo had at the last fetch that
+    /// worked, for the repos it read. A repo that failed has no count, so
+    /// the next fetch expects a full page of it and gives it a request with
+    /// no other open PRs expected in it.
+    open_pr_counts: HashMap<String, usize>,
+}
+
+impl CarryOver {
+    /// Fetches open PRs for every `owner/name` in `repos` and classifies each
+    /// into its popover section, in two passes. The light pass reads, for
+    /// every open PR, only the fields that tell whether it changed. The
+    /// detail pass reads everything else a row is built from, and only for
+    /// the PRs the detail cache cannot answer for: new ones, changed ones,
+    /// and all of them once the cache is [`FULL_REFRESH_SECS`] old. The rows
+    /// are the same whatever it holds.
+    ///
+    /// Make every fetch of one run of the app through the same `CarryOver`:
+    /// a fresh one costs a read of every PR's detail. A fetch that fails
+    /// resets none of it.
+    ///
+    /// In the light pass repos share a request, as aliased `repository`
+    /// fields, while the open PRs expected of them (each repo's count at the
+    /// last fetch; a repo without one counts as a full page) stay within
+    /// [`MAX_PRS_PER_REQUEST`]; a detail request asks for at most as many
+    /// PRs. Requests go out one at a time.
+    /// Vanished or inaccessible repos are skipped rather than failing the
+    /// sync. A request GitHub refuses for its size is split and retried; a
+    /// repo it refuses even alone, or that is still unread once a pass has
+    /// sent [`MAX_REQUESTS_PER_PASS`] requests, is reported in `failed_repos`
+    /// and the fetch succeeds without it.
+    /// Each PR also gets the state of the viewer's Copilot task behind it,
+    /// read in one more request that the gate may hold back and that cannot
+    /// fail the fetch.
+    pub async fn fetch_open_prs(
+        &mut self,
+        token: &str,
+        repos: &[String],
+    ) -> Result<FetchedPrs, GithubError> {
+        self.fetch_through(&Client::live(token), repos).await
+    }
+
+    async fn fetch_through<T: Transport>(
+        &mut self,
+        client: &Client<'_, T>,
+        repos: &[String],
+    ) -> Result<FetchedPrs, GithubError> {
+        let fetched = client
+            .fetch_open_prs_with_tasks(
+                repos,
+                &self.open_pr_counts,
+                &mut self.detail_cache,
+                &mut self.agent_tasks_gate,
+            )
+            .await?;
+        self.open_pr_counts.clone_from(&fetched.open_counts);
+        Ok(fetched)
+    }
 }
 
 /// Asks Copilot to resolve `pr`'s merge conflict, with a comment posted as the
@@ -9337,5 +9371,82 @@ mod tests {
                 reset_epoch_secs: Some(4600)
             })
         ));
+    }
+
+    // A run of syncs through one `CarryOver`, as the app makes them.
+
+    /// One fetch of `repos` through the fake's default client, on
+    /// `carry_over`.
+    fn fetch_carrying(
+        github: &Canned,
+        carry_over: &mut CarryOver,
+        repos: &[&str],
+    ) -> Result<FetchedPrs, GithubError> {
+        let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
+        run(carry_over.fetch_through(&github.client(), &repos))
+    }
+
+    #[test]
+    fn a_second_fetch_with_nothing_changed_sends_no_detail_request() {
+        let round = || widgets_round(vec![settled("PR_1", 1, json!({}))]);
+        let github = Canned::new(vec![round(), tasks(vec![]), round(), tasks(vec![])]);
+        let mut carry_over = CarryOver::default();
+
+        let first = fetch_carrying(&github, &mut carry_over, &["acme/widgets"]).unwrap();
+        assert_eq!(github.detail_ids(), vec![vec!["PR_1"]]);
+
+        let second = fetch_carrying(&github, &mut carry_over, &["acme/widgets"]).unwrap();
+
+        assert_eq!(github.detail_ids().len(), 1);
+        assert_eq!(format!("{:?}", second.prs), format!("{:?}", first.prs));
+    }
+
+    /// A repo never fetched is expected to fill a request by itself.
+    #[test]
+    fn repos_share_a_request_once_a_fetch_has_counted_their_open_prs() {
+        let widgets = || repo_named("acme/widgets", vec![settled("PR_1", 1, json!({}))], None);
+        let gadgets = || repo_named("acme/gadgets", vec![settled("PR_2", 2, json!({}))], None);
+        let github = Canned::new(vec![
+            ok(prs_round(5000, vec![widgets()])),
+            ok(prs_round(5000, vec![gadgets()])),
+            tasks(vec![]),
+            ok(prs_round(5000, vec![widgets(), gadgets()])),
+            tasks(vec![]),
+        ]);
+        let repos = ["acme/widgets", "acme/gadgets"];
+        let mut carry_over = CarryOver::default();
+        fetch_carrying(&github, &mut carry_over, &repos).unwrap();
+        assert_eq!(github.request_count(), 2);
+
+        let second = fetch_carrying(&github, &mut carry_over, &repos).unwrap();
+
+        assert_eq!(github.request_count(), 3);
+        assert_eq!(second.prs.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_fetch_loses_neither_the_cache_nor_what_the_gate_learned() {
+        let round = || widgets_round(vec![settled("PR_1", 1, json!({}))]);
+        let github = Canned::new(vec![
+            round(),
+            // The token may not read tasks, which shuts the gate.
+            answer(404, &[], json!({})),
+            // The second fetch is rate limited in its light pass.
+            answer(403, &[("x-ratelimit-reset", "4600")], json!({})),
+            // The third: the light pass and nothing else.
+            round(),
+        ]);
+        let mut carry_over = CarryOver::default();
+        fetch_carrying(&github, &mut carry_over, &["acme/widgets"]).unwrap();
+        assert!(matches!(
+            fetch_carrying(&github, &mut carry_over, &["acme/widgets"]),
+            Err(GithubError::RateLimited { .. })
+        ));
+
+        let third = fetch_carrying(&github, &mut carry_over, &["acme/widgets"]).unwrap();
+
+        assert_eq!(rows(&third), vec![("acme/widgets", 1)]);
+        assert_eq!(github.detail_ids().len(), 1, "the detail is read once");
+        assert_eq!(github.gets.lock().unwrap().len(), 1, "the tasks too");
     }
 }
