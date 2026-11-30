@@ -545,14 +545,15 @@ impl<T: Transport> Client<'_, T> {
                 "GitHub rejected the token. Check that it is valid and not expired.".into(),
             ));
         }
-        // Both are read as quota refusals: the primary limit answers 403, the
-        // secondary limit 429.
+        // Called only once the answer is known to be a quota refusal.
+        let rate_limited = || GithubError::RateLimited {
+            reset_epoch_secs: graphql_quota_reset(&response.headers, (self.now_epoch_secs)()),
+        };
+        // Both statuses are read as quota refusals, whichever limit sent them.
         if response.status == reqwest::StatusCode::FORBIDDEN
             || response.status == reqwest::StatusCode::TOO_MANY_REQUESTS
         {
-            return Err(GithubError::RateLimited {
-                reset_epoch_secs: rate_limit_reset(&response.headers, (self.now_epoch_secs)()),
-            });
+            return Err(rate_limited());
         }
         if !response.status.is_success() {
             return Err(GithubError::Other(format!(
@@ -566,25 +567,18 @@ impl<T: Transport> Client<'_, T> {
             .map(|v| v.to_str().unwrap_or_default().to_string());
         let parsed = serde_json::from_str::<GraphQlResponse>(&response.body)
             .map_err(|_| GithubError::Other("GitHub returned an unexpected response.".into()))?;
-        Ok((parsed, scopes))
-    }
-
-    /// [`Client::graphql`] for the requests of [`Client::fetch_open_prs`]: a
-    /// quota refusal among the answer's errors fails the request, whether
-    /// or not `data` came with it. A null the fetch then finds in `data`
-    /// was not left by a spent quota, so asking again for it is safe.
-    async fn graphql_within_quota(
-        &self,
-        query: &str,
-        variables: Value,
-    ) -> Result<GraphQlResponse, GithubError> {
-        let response = self.graphql(query, variables).await?;
-        if is_quota_refusal(&response.errors) {
-            return Err(GithubError::RateLimited {
-                reset_epoch_secs: None,
-            });
+        // A spent quota answers 200 with the refusal among its errors, and
+        // may send `data` all the same. Failing here, whatever else the
+        // answer says, means a null a caller finds in `data` was not left
+        // by a spent quota.
+        if parsed
+            .errors
+            .iter()
+            .any(|e| e.kind.as_deref() == Some(RATE_LIMITED))
+        {
+            return Err(rate_limited());
         }
-        Ok(response)
+        Ok((parsed, scopes))
     }
 
     async fn validate_token(&self) -> Result<ValidatedToken, String> {
@@ -724,7 +718,7 @@ impl<T: Transport> Client<'_, T> {
             }
             query.push('}');
 
-            let response = self.graphql_within_quota(&query, json!({})).await?;
+            let response = self.graphql(&query, json!({})).await?;
             // GitHub's merge estimates count from when it answered.
             let answered_at = crate::sync::now_epoch_ms();
             let over_limit: Vec<&GraphQlError> = response
@@ -858,9 +852,7 @@ impl<T: Transport> Client<'_, T> {
             }
             requests += 1;
             let ids: Vec<&str> = request.iter().map(|(_, id)| id.as_str()).collect();
-            let response = self
-                .graphql_within_quota(&detail_query(), json!({ "ids": ids }))
-                .await?;
+            let response = self.graphql(&detail_query(), json!({ "ids": ids })).await?;
             let errored = !response.errors.is_empty();
             let over_limit = response
                 .errors
@@ -1080,7 +1072,7 @@ impl<T: Transport> Client<'_, T> {
             return Ok(());
         };
         let response = self
-            .graphql_within_quota(
+            .graphql(
                 CHECK_DETAIL_QUERY,
                 json!({ "owner": owner, "name": name, "number": number }),
             )
@@ -1323,19 +1315,35 @@ impl<T: Transport> Client<'_, T> {
     }
 }
 
+/// A header holding a whole number, as the quota headers do.
+fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
 /// When the current quota window resets. `retry-after` counts seconds from
 /// `now_epoch_secs`; `x-ratelimit-reset` is already an absolute epoch.
 fn rate_limit_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
-    let value = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-    if let Some(seconds) = value("retry-after") {
+    if let Some(seconds) = header_u64(headers, "retry-after") {
         return Some(now_epoch_secs + seconds);
     }
-    value("x-ratelimit-reset")
+    header_u64(headers, "x-ratelimit-reset")
+}
+
+/// When a GraphQL quota refusal lifts, by GitHub's documented rule.
+/// `x-ratelimit-reset` rides every answer, so it times the refusal only
+/// when the primary quota is the one spent; a secondary limit without
+/// `retry-after` has no known end.
+fn graphql_quota_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
+    if let Some(seconds) = header_u64(headers, "retry-after") {
+        return Some(now_epoch_secs + seconds);
+    }
+    if header_u64(headers, "x-ratelimit-remaining") != Some(0) {
+        return None;
+    }
+    header_u64(headers, "x-ratelimit-reset")
 }
 
 pub fn now_epoch_secs() -> u64 {
@@ -1345,21 +1353,9 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether GitHub refused the query for quota, whatever else it says.
-fn is_quota_refusal(errors: &[GraphQlError]) -> bool {
-    errors
-        .iter()
-        .any(|e| e.kind.as_deref() == Some(RATE_LIMITED))
-}
-
-/// Folds a GraphQL-level error list into one typed error. GitHub tags quota
-/// refusals with `"type": "RATE_LIMITED"`.
+/// Folds a GraphQL-level error list into one typed error. A quota refusal
+/// never gets here: [`Client::graphql_with_scopes`] fails on it first.
 fn error_from_graphql(errors: Vec<GraphQlError>) -> GithubError {
-    if is_quota_refusal(&errors) {
-        return GithubError::RateLimited {
-            reset_epoch_secs: None,
-        };
-    }
     GithubError::Other(
         errors
             .into_iter()
@@ -4579,28 +4575,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_limited_graphql_error_is_typed_as_rate_limited() {
-        let errors = vec![
-            GraphQlError {
-                message: "something else".into(),
-                kind: None,
-                path: Vec::new(),
-            },
-            GraphQlError {
-                message: "API rate limit exceeded".into(),
-                kind: Some("RATE_LIMITED".into()),
-                path: Vec::new(),
-            },
-        ];
-        assert_eq!(
-            error_from_graphql(errors),
-            GithubError::RateLimited {
-                reset_epoch_secs: None
-            }
-        );
-    }
-
-    #[test]
     fn other_graphql_errors_surface_the_first_message() {
         let errors = vec![GraphQlError {
             message: "Something exploded".into(),
@@ -7364,7 +7338,10 @@ mod tests {
     fn a_403_is_rate_limiting_until_the_reset_header() {
         let github = Canned::new(vec![answer(
             403,
-            &[("x-ratelimit-reset", "1784205296")],
+            &[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", "1784205296"),
+            ],
             json!({ "message": "API rate limit exceeded" }),
         )]);
 
@@ -7444,6 +7421,102 @@ mod tests {
                 "data": null,
                 "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }]
             }),
+        )]);
+
+        let result = fetch_open(&github, &["acme/widgets"]);
+
+        assert_eq!(
+            result.err(),
+            Some(GithubError::RateLimited {
+                reset_epoch_secs: None
+            })
+        );
+    }
+
+    /// GitHub's answer to a query its quota refuses: HTTP 200, whatever the
+    /// headers say of the window.
+    fn rate_limited_with(header_pairs: &[(&str, &str)]) -> HttpResponse {
+        answer(
+            200,
+            header_pairs,
+            json!({
+                "data": null,
+                "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }]
+            }),
+        )
+    }
+
+    /// A spent primary limit answers 200, and its headers say when the
+    /// window reopens.
+    #[test]
+    fn a_graphql_refusal_with_a_spent_quota_is_rate_limited_until_the_reset_header() {
+        let github = Canned::new(vec![rate_limited_with(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1784205296"),
+        ])]);
+
+        let result = fetch_open(&github, &["acme/widgets"]);
+
+        assert_eq!(
+            result.err(),
+            Some(GithubError::RateLimited {
+                reset_epoch_secs: Some(1_784_205_296)
+            })
+        );
+    }
+
+    /// GitHub sends `x-ratelimit-reset` on every answer, so with quota left
+    /// it is not when this refusal lifts.
+    #[test]
+    fn a_graphql_refusal_with_quota_left_has_no_reset_time() {
+        let github = Canned::new(vec![rate_limited_with(&[
+            ("x-ratelimit-remaining", "4000"),
+            ("x-ratelimit-reset", "1784205296"),
+        ])]);
+
+        let result = fetch_open(&github, &["acme/widgets"]);
+
+        assert_eq!(
+            result.err(),
+            Some(GithubError::RateLimited {
+                reset_epoch_secs: None
+            })
+        );
+    }
+
+    /// The canned clock reads 1000.
+    #[test]
+    fn retry_after_times_a_graphql_refusal_whatever_the_other_headers_say() {
+        for remaining in ["0", "4000"] {
+            let github = Canned::new(vec![rate_limited_with(&[
+                ("retry-after", "60"),
+                ("x-ratelimit-remaining", remaining),
+                ("x-ratelimit-reset", "1784205296"),
+            ])]);
+
+            let result = fetch_open(&github, &["acme/widgets"]);
+
+            assert_eq!(
+                result.err(),
+                Some(GithubError::RateLimited {
+                    reset_epoch_secs: Some(1_060)
+                }),
+                "remaining: {remaining}"
+            );
+        }
+    }
+
+    /// A secondary limit can answer 403 while the primary window still has
+    /// quota, and that window's reset says nothing of it.
+    #[test]
+    fn a_403_with_quota_left_and_no_retry_after_has_no_reset_time() {
+        let github = Canned::new(vec![answer(
+            403,
+            &[
+                ("x-ratelimit-remaining", "4000"),
+                ("x-ratelimit-reset", "1784205296"),
+            ],
+            json!({ "message": "You have exceeded a secondary rate limit" }),
         )]);
 
         let result = fetch_open(&github, &["acme/widgets"]);
@@ -7606,6 +7679,28 @@ mod tests {
             data[format!("m{i}")] = repo;
         }
         ok(data)
+    }
+
+    /// Merges read from beside a quota refusal would pass for the whole
+    /// range, and the sync loop would not back off.
+    #[test]
+    fn a_rate_limit_refusal_beside_data_fails_the_merged_scan_as_rate_limited() {
+        let github = Canned::new(vec![rate_limited_beside(json!({
+            "m0": merged_repo("acme/widgets", vec![], None)
+        }))]);
+
+        let result = catch_up(
+            &github,
+            &["acme/widgets"],
+            &watermarks(&[("acme/widgets", None)]),
+        );
+
+        assert_eq!(
+            result.err(),
+            Some(GithubError::RateLimited {
+                reset_epoch_secs: None
+            })
+        );
     }
 
     /// A round answering acme/widgets alone with a single page.
@@ -9542,7 +9637,14 @@ mod tests {
     #[test]
     fn a_rate_limit_reading_a_failed_repos_check_detail_fails_the_fetch() {
         let mut responses = a_sync_then_one_with_pr_2_refused();
-        responses.push(answer(403, &[("x-ratelimit-reset", "4600")], json!({})));
+        responses.push(answer(
+            403,
+            &[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", "4600"),
+            ],
+            json!({}),
+        ));
         let github = Canned::scripting_detail(responses);
         let mut cache = DetailCache::default();
         sync_on(&github, &mut cache);
@@ -9579,7 +9681,14 @@ mod tests {
     fn a_rate_limit_in_the_detail_pass_fails_the_fetch() {
         let github = Canned::scripting_detail(vec![
             widgets_round(vec![settled("PR_1", 1, json!({}))]),
-            answer(403, &[("x-ratelimit-reset", "4600")], json!({})),
+            answer(
+                403,
+                &[
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "4600"),
+                ],
+                json!({}),
+            ),
         ]);
 
         let fetched = fetch_open(&github, &["acme/widgets"]);
@@ -9651,7 +9760,14 @@ mod tests {
             // The token may not read tasks, which shuts the gate.
             answer(404, &[], json!({})),
             // The second fetch is rate limited in its light pass.
-            answer(403, &[("x-ratelimit-reset", "4600")], json!({})),
+            answer(
+                403,
+                &[
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "4600"),
+                ],
+                json!({}),
+            ),
             // The third: the light pass and nothing else.
             round(),
         ]);
