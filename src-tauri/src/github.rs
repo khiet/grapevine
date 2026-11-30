@@ -9352,98 +9352,121 @@ mod tests {
         assert_eq!(fetched.failed_repos, ["acme/widgets"]);
     }
 
-    /// The light round of `acme/widgets` with PR 1 failing CI, and PRs 2 and
-    /// 3 settled.
-    fn three_widgets_round() -> HttpResponse {
+    /// PR `number` of `acme/widgets` as of `updated_at`. PR 1 fails CI, so
+    /// it calls for check detail; the others are settled.
+    fn widget(number: u64, updated_at: &str) -> Value {
+        let commits = ci_commits(if number == 1 { "FAILURE" } else { "SUCCESS" });
+        settled(
+            &format!("PR_{number}"),
+            number,
+            json!({ "updatedAt": updated_at, "commits": commits }),
+        )
+    }
+
+    /// When PRs 1 to 3 of the widgets were last touched, in the sync that
+    /// fills the cache and in the ones after it. PR 4 stands still.
+    const SEEDED: &str = "2026-07-11T00:00:00Z";
+    const TOUCHED: &str = "2026-07-12T00:00:00Z";
+
+    /// The light round of four widgets, PRs 1 to 3 as of `updated_at`.
+    fn four_widgets_round(updated_at: &str) -> HttpResponse {
         widgets_round(vec![
-            settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
-            settled("PR_2", 2, json!({})),
-            settled("PR_3", 3, json!({})),
+            widget(1, updated_at),
+            widget(2, updated_at),
+            widget(3, updated_at),
+            widget(4, SEEDED),
         ])
     }
 
-    /// A sync of [`three_widgets_round`] with nothing cached, up to the end
-    /// of its detail requests: PR 2 is refused its detail, then refused it
-    /// alone.
-    fn three_widgets_with_pr_2_refused() -> Vec<HttpResponse> {
+    /// Two syncs of the four widgets, the second up to the end of its detail
+    /// requests. The first reads every detail. By the second PRs 1 to 3 have
+    /// changed, and PR 2 is refused its detail, then refused it alone.
+    fn a_sync_then_one_with_pr_2_refused() -> Vec<HttpResponse> {
         vec![
-            three_widgets_round(),
+            four_widgets_round(SEEDED),
+            ok(detail_answer((1..=4).map(|n| widget(n, SEEDED)).collect())),
+            failed_checks(),
+            four_widgets_round(TOUCHED),
             over_limit(
-                detail_answer(vec![
-                    settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
-                    Value::Null,
-                    settled("PR_3", 3, json!({})),
-                ]),
+                detail_answer(vec![widget(1, TOUCHED), Value::Null, widget(3, TOUCHED)]),
                 vec![json!(["nodes", 1])],
             ),
             over_limit(detail_answer(vec![Value::Null]), vec![json!(["nodes", 0])]),
         ]
     }
 
-    /// The repo fails either way, but what GitHub did answer is not paid
-    /// for again on every sync until the refusal clears.
+    /// What GitHub did answer for a repo that fails is not paid for again
+    /// on every sync until the refusal clears.
     #[test]
     fn a_repo_failed_by_one_refused_pr_is_asked_only_for_that_pr_next_sync() {
-        let mut responses = three_widgets_with_pr_2_refused();
+        let mut responses = a_sync_then_one_with_pr_2_refused();
         responses.extend([
             failed_checks(),
-            three_widgets_round(),
-            ok(detail_answer(vec![settled("PR_2", 2, json!({}))])),
+            four_widgets_round(TOUCHED),
+            ok(detail_answer(vec![widget(2, TOUCHED)])),
         ]);
         let github = Canned::scripting_detail(responses);
         let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
 
-        let first = sync_on(&github, &mut cache);
-        assert!(first.prs.is_empty());
-        assert_eq!(first.failed_repos, ["acme/widgets"]);
-        assert!(!first.open_counts.contains_key("acme/widgets"));
+        let failed = sync_on(&github, &mut cache);
+        assert_eq!(asked_ids(&github, 4), json!(["PR_1", "PR_2", "PR_3"]));
+        assert!(failed.prs.is_empty());
+        assert_eq!(failed.failed_repos, ["acme/widgets"]);
+        assert!(!failed.open_counts.contains_key("acme/widgets"));
 
-        let second = sync_on(&github, &mut cache);
+        let next = sync_on(&github, &mut cache);
 
         // The light pass and PR 2's detail: PR 1's checks are kept too.
-        assert_eq!(github.request_count(), 6);
-        assert_eq!(asked_ids(&github, 5), json!(["PR_2"]));
-        assert!(second.failed_repos.is_empty());
-        assert_eq!(second.prs.len(), 3);
-        let failing = second.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(github.request_count(), 9);
+        assert_eq!(asked_ids(&github, 8), json!(["PR_2"]));
+        assert!(next.failed_repos.is_empty());
+        assert_eq!(next.prs.len(), 4);
+        let failing = next.prs.iter().find(|pr| pr.number == 1).unwrap();
         assert_eq!(failing.failing_checks, vec!["build"]);
     }
 
+    /// PR 1's detail is kept short of its checks, which is no answer for
+    /// it: the failed repo's cache holds to the rule every repo's does.
     #[test]
     fn check_detail_declined_for_a_failed_repo_is_asked_for_again_next_sync() {
-        let mut responses = three_widgets_with_pr_2_refused();
+        let mut responses = a_sync_then_one_with_pr_2_refused();
         responses.extend([
             answer(
                 200,
                 &[],
                 json!({ "data": null, "errors": [{ "message": "Something went wrong" }] }),
             ),
-            three_widgets_round(),
-            ok(detail_answer(vec![
-                settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
-                settled("PR_2", 2, json!({})),
-            ])),
+            four_widgets_round(TOUCHED),
+            ok(detail_answer(vec![widget(1, TOUCHED), widget(2, TOUCHED)])),
             failed_checks(),
         ]);
         let github = Canned::scripting_detail(responses);
         let mut cache = DetailCache::default();
         sync_on(&github, &mut cache);
+        sync_on(&github, &mut cache);
 
-        let second = sync_on(&github, &mut cache);
+        let next = sync_on(&github, &mut cache);
 
-        assert_eq!(asked_ids(&github, 5), json!(["PR_1", "PR_2"]));
-        let failing = second.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(asked_ids(&github, 8), json!(["PR_1", "PR_2"]));
+        let failing = next.prs.iter().find(|pr| pr.number == 1).unwrap();
         assert_eq!(failing.failing_checks, vec!["build"]);
     }
 
     /// The repo has failed by then, but a spent quota is no partial read.
     #[test]
     fn a_rate_limit_reading_a_failed_repos_check_detail_fails_the_fetch() {
-        let mut responses = three_widgets_with_pr_2_refused();
+        let mut responses = a_sync_then_one_with_pr_2_refused();
         responses.push(answer(403, &[("x-ratelimit-reset", "4600")], json!({})));
         let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
 
-        let fetched = fetch_open(&github, &["acme/widgets"]);
+        let fetched = run(github.client().fetch_open_prs(
+            &["acme/widgets".to_string()],
+            &HashMap::new(),
+            &mut cache,
+        ));
 
         assert!(matches!(
             fetched,
