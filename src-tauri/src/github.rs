@@ -888,10 +888,10 @@ impl<T: Transport> Client<'_, T> {
 
         let mut prs = Vec::new();
         for (index, mut repo) in read.into_iter().enumerate() {
-            if without_detail.contains(&index) {
-                failed_repos.push(repo.full);
-                continue;
-            }
+            // A repo short of a PR's detail fails for this sync and gets no
+            // rows, but the details that were read for it are cached like
+            // any other repo's, so the next sync asks only for the rest.
+            let failed = without_detail.contains(&index);
             let mut details = HashMap::new();
             let mut open = 0;
             // A page at a time: a queue estimate counts from when GitHub
@@ -921,18 +921,26 @@ impl<T: Transport> Client<'_, T> {
                         cache.detail(&repo.full, id).cloned()
                     };
                     let Some(detail) = detail else { continue };
-                    // The estimate counts down between syncs without the PR
-                    // changing, so it is always this sync's.
-                    let mut node = detail.clone();
-                    node["mergeQueueEntry"] =
-                        light.get("mergeQueueEntry").cloned().unwrap_or_default();
-                    nodes.push(node);
+                    if !failed {
+                        // The estimate counts down between syncs without the
+                        // PR changing, so it is always this sync's.
+                        let mut node = detail.clone();
+                        node["mergeQueueEntry"] =
+                            light.get("mergeQueueEntry").cloned().unwrap_or_default();
+                        nodes.push(node);
+                    }
                     details.insert(id.to_string(), detail);
                 }
-                repo.header["pullRequests"] = json!({ "nodes": nodes });
-                collect_repo_prs(&repo.header, &viewer, *answered_at, &mut prs);
+                if !failed {
+                    repo.header["pullRequests"] = json!({ "nodes": nodes });
+                    collect_repo_prs(&repo.header, &viewer, *answered_at, &mut prs);
+                }
             }
-            open_counts.insert(repo.full.clone(), open);
+            if failed {
+                failed_repos.push(repo.full.clone());
+            } else {
+                open_counts.insert(repo.full.clone(), open);
+            }
             cache.repos.insert(repo.full, details);
         }
         cache.repos.retain(|repo, _| repos.contains(repo));
@@ -1606,7 +1614,9 @@ impl CarryOver {
     /// sync. A request GitHub refuses for its size is split and retried; a
     /// repo it refuses even alone, or that is still unread once a pass has
     /// sent [`MAX_REQUESTS_PER_PASS`] requests, is reported in `failed_repos`
-    /// and the fetch succeeds without it.
+    /// and the fetch succeeds without it. The details read for a repo that
+    /// fails in the detail pass are cached all the same, so the next fetch
+    /// asks only for the ones it is short of.
     /// Each PR also gets the state of the viewer's Copilot task behind it,
     /// read in one more request that the gate may hold back and that cannot
     /// fail the fetch.
@@ -9340,6 +9350,90 @@ mod tests {
 
         assert!(fetched.prs.is_empty());
         assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+    }
+
+    /// The light round of `acme/widgets` with PR 1 failing CI, and PRs 2 and
+    /// 3 settled.
+    fn three_widgets_round() -> HttpResponse {
+        widgets_round(vec![
+            settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
+            settled("PR_2", 2, json!({})),
+            settled("PR_3", 3, json!({})),
+        ])
+    }
+
+    /// A sync of [`three_widgets_round`] with nothing cached, up to the end
+    /// of its detail requests: PR 2 is refused its detail, then refused it
+    /// alone.
+    fn three_widgets_with_pr_2_refused() -> Vec<HttpResponse> {
+        vec![
+            three_widgets_round(),
+            over_limit(
+                detail_answer(vec![
+                    settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
+                    Value::Null,
+                    settled("PR_3", 3, json!({})),
+                ]),
+                vec![json!(["nodes", 1])],
+            ),
+            over_limit(detail_answer(vec![Value::Null]), vec![json!(["nodes", 0])]),
+        ]
+    }
+
+    /// The repo fails either way, but what GitHub did answer is not paid
+    /// for again on every sync until the refusal clears.
+    #[test]
+    fn a_repo_failed_by_one_refused_pr_is_asked_only_for_that_pr_next_sync() {
+        let mut responses = three_widgets_with_pr_2_refused();
+        responses.extend([
+            failed_checks(),
+            three_widgets_round(),
+            ok(detail_answer(vec![settled("PR_2", 2, json!({}))])),
+        ]);
+        let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+
+        let first = sync_on(&github, &mut cache);
+        assert!(first.prs.is_empty());
+        assert_eq!(first.failed_repos, ["acme/widgets"]);
+        assert!(!first.open_counts.contains_key("acme/widgets"));
+
+        let second = sync_on(&github, &mut cache);
+
+        // The light pass and PR 2's detail: PR 1's checks are kept too.
+        assert_eq!(github.request_count(), 6);
+        assert_eq!(asked_ids(&github, 5), json!(["PR_2"]));
+        assert!(second.failed_repos.is_empty());
+        assert_eq!(second.prs.len(), 3);
+        let failing = second.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(failing.failing_checks, vec!["build"]);
+    }
+
+    #[test]
+    fn check_detail_declined_for_a_failed_repo_is_asked_for_again_next_sync() {
+        let mut responses = three_widgets_with_pr_2_refused();
+        responses.extend([
+            answer(
+                200,
+                &[],
+                json!({ "data": null, "errors": [{ "message": "Something went wrong" }] }),
+            ),
+            three_widgets_round(),
+            ok(detail_answer(vec![
+                settled("PR_1", 1, json!({ "commits": ci_commits("FAILURE") })),
+                settled("PR_2", 2, json!({})),
+            ])),
+            failed_checks(),
+        ]);
+        let github = Canned::scripting_detail(responses);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        let second = sync_on(&github, &mut cache);
+
+        assert_eq!(asked_ids(&github, 5), json!(["PR_1", "PR_2"]));
+        let failing = second.prs.iter().find(|pr| pr.number == 1).unwrap();
+        assert_eq!(failing.failing_checks, vec!["build"]);
     }
 
     #[test]
