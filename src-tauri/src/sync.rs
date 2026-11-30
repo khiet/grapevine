@@ -1,4 +1,4 @@
-use std::{sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
@@ -7,14 +7,14 @@ use crate::{
     agent_tasks, github,
     github::{GithubError, PullRequest, RateLimit},
     keychain, merged,
-    pr_state::{Effects, PrState, Snapshot},
+    pr_state::{Effects, OpenPrs, PrState, Snapshot},
     settings,
     store::{self, Store},
 };
 
 /// Remaining GraphQL budget under which the loop stops syncing until the
-/// window resets. A sync costs a handful of points out of 5000/hour, so
-/// this leaves the rest of the budget to whatever else shares the token.
+/// window resets. A sync costs about 7 points per watched repo out of
+/// 5000/hour, so this leaves a little to whatever else shares the token.
 const RATE_LIMIT_RESERVE: u64 = 100;
 /// First retry delay after a failed sync; doubles per consecutive failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(15);
@@ -41,6 +41,10 @@ pub struct SyncState {
     /// Whether a sync may ask GitHub for Copilot tasks. Only the sync loop
     /// touches it, one sync at a time.
     agent_tasks_gate: Mutex<agent_tasks::Gate>,
+    /// How many open PRs each watched repo had at the last sync, for the
+    /// repos that sync read. It sizes the next sync's requests. Only the
+    /// sync loop touches it, one sync at a time.
+    open_pr_counts: Mutex<HashMap<String, usize>>,
 }
 
 impl SyncState {
@@ -356,12 +360,12 @@ async fn sync_once(app: &AppHandle) -> Outcome {
     let result = fetch(app).await;
     let (delivered, outcome) = match result {
         Ok(Some(FetchResult {
-            prs,
+            open,
             catch_up,
             rate_limit,
         })) => (
             transition(app, |state| {
-                state.sync_succeeded(prs, catch_up, now_epoch_ms())
+                state.sync_succeeded(open, catch_up, now_epoch_ms())
             }),
             Outcome::Synced { rate_limit },
         ),
@@ -430,7 +434,7 @@ async fn poll_deploys(app: &AppHandle) -> Result<(), GithubError> {
 /// One sync's fetch: the open PRs, what the watched repos merged since the
 /// previous sync, and the budget GitHub reported last.
 struct FetchResult {
-    prs: Vec<PullRequest>,
+    open: OpenPrs,
     catch_up: merged::CatchUp,
     rate_limit: Option<RateLimit>,
 }
@@ -456,11 +460,18 @@ async fn fetch(app: &AppHandle) -> Result<Option<FetchResult>, GithubError> {
     // across the await.
     let state = app.state::<SyncState>();
     let mut gate = state.agent_tasks_gate.lock().unwrap().clone();
-    let fetched = github::fetch_open_prs(&token, &repos, &mut gate).await;
+    let expected = state.open_pr_counts.lock().unwrap().clone();
+    let fetched = github::fetch_open_prs(&token, &repos, &expected, &mut gate).await;
     *state.agent_tasks_gate.lock().unwrap() = gate;
     let fetched = fetched?;
+    // A repo that failed has no count, so the next sync expects a full page
+    // of it and gives it a request with no other open PRs expected in it.
+    *state.open_pr_counts.lock().unwrap() = fetched.open_counts;
     Ok(Some(FetchResult {
-        prs: fetched.prs,
+        open: OpenPrs {
+            prs: fetched.prs,
+            failed_repos: fetched.failed_repos,
+        },
         catch_up: caught_up.catch_up,
         rate_limit: fetched.rate_limit.or(caught_up.rate_limit),
     }))

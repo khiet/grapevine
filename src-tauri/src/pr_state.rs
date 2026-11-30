@@ -72,11 +72,40 @@ pub struct Snapshot {
     /// Epoch ms of the last successful sync. Survives failed syncs: it dates
     /// the list the popover is still showing.
     pub last_sync_at: Option<u64>,
-    /// User-facing message of the most recent failure; cleared by a success.
+    /// User-facing message of the most recent failure: a sync that failed,
+    /// or one that went through without some watched repos. Cleared by a
+    /// sync that read them all.
     pub sync_error: Option<String>,
     /// A sync is under way or has been asked for; see [`PrState::begin_sync`].
     /// The popover holds its Sync now button busy while this is set.
     pub syncing: bool,
+}
+
+/// What one sync read of the open PRs.
+pub struct OpenPrs {
+    /// The rows GitHub answered. No row is from a repo in `failed_repos`.
+    pub prs: Vec<PullRequest>,
+    /// Watched repos GitHub would not serve this sync.
+    pub failed_repos: Vec<String>,
+}
+
+/// A read in which every watched repo answered.
+impl From<Vec<PullRequest>> for OpenPrs {
+    fn from(prs: Vec<PullRequest>) -> Self {
+        OpenPrs {
+            prs,
+            failed_repos: Vec::new(),
+        }
+    }
+}
+
+/// What the popover says of a sync that went through without `failed`.
+fn partial_sync_error(failed: &[String]) -> Option<String> {
+    match failed {
+        [] => None,
+        [repo] => Some(format!("Couldn't sync {repo}")),
+        repos => Some(format!("Couldn't sync {} repos", repos.len())),
+    }
 }
 
 /// What the caller must do after a transition. `snapshot` is always published
@@ -252,19 +281,54 @@ impl PrState {
         Some(inner.no_effects())
     }
 
-    /// A sync fetched `prs` and read `catch_up` from GitHub's merged lists.
+    /// A sync fetched `open` and read `catch_up` from GitHub's merged lists.
     /// The merges enter the merged list and the merge watermarks move past
     /// them together. Unread counts are computed against the read watermarks
     /// as they are now, not as they were when the fetch started.
+    ///
+    /// A repo the fetch failed on keeps the rows the Snapshot has for it, so
+    /// their read watermarks, turn starts and snoozes survive, and the
+    /// Snapshot names the failure in `sync_error`. A kept row is not proof
+    /// its PR is open: it leaves when the catch-up reports the PR merged,
+    /// and it never takes an entry out of the merged list.
     pub fn sync_succeeded(
         &self,
-        mut prs: Vec<PullRequest>,
+        open: impl Into<OpenPrs>,
         catch_up: merged::CatchUp,
         now_epoch_ms: u64,
     ) -> Effects {
+        let OpenPrs {
+            mut prs,
+            failed_repos,
+        } = open.into();
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
+        let merged_now: HashSet<String> = catch_up.merged.iter().map(merged::key).collect();
+        let mut kept: Vec<PullRequest> = std::mem::take(&mut inner.snapshot.prs)
+            .into_iter()
+            .filter(|pr| {
+                failed_repos
+                    .iter()
+                    .any(|repo| repo.eq_ignore_ascii_case(&pr.repo))
+            })
+            .filter(|pr| !merged_now.contains(&unread::key(pr)))
+            .collect();
+        for pr in &mut kept {
+            // Back to what GitHub's state made of it, as the passes below
+            // expect of every row; a fix request still live hands it over
+            // again.
+            if let Some(displaced) = inner.displaced_turns.remove(&unread::key(pr)) {
+                fix_requests::take_back(pr, displaced);
+            }
+        }
+        // Before the kept rows join: only a row GitHub just answered shows
+        // its PR open, and so reopened if the merged list has it.
         let merged_changed = merged::apply(&prs, catch_up.merged, &mut inner.merged);
+        if !kept.is_empty() {
+            prs.append(&mut kept);
+            // Most recently updated first, as the fetch orders its own rows.
+            prs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        }
         let watermarks_changed = inner.merge_watermarks != catch_up.watermarks;
         inner.merge_watermarks = catch_up.watermarks;
         let fixes_changed = fix_requests::apply(
@@ -294,7 +358,7 @@ impl PrState {
             snoozed: Vec::new(),
             has_synced: true,
             last_sync_at: Some(now_epoch_ms),
-            sync_error: None,
+            sync_error: partial_sync_error(&failed_repos),
             syncing: false,
         };
         inner.mirror_snoozes();
@@ -2632,5 +2696,182 @@ mod tests {
             assert_eq!(row.turn, Some(Turn::Theirs), "{stale:?}");
             assert_eq!(effects.tray_count, Some(0), "{stale:?}");
         }
+    }
+
+    /// What a sync read when GitHub would not serve `failed`.
+    fn without(prs: Vec<PullRequest>, failed: &[&str]) -> OpenPrs {
+        OpenPrs {
+            prs,
+            failed_repos: failed.iter().map(|repo| repo.to_string()).collect(),
+        }
+    }
+
+    fn numbers(snapshot: &Snapshot) -> Vec<(&str, u64)> {
+        snapshot
+            .prs
+            .iter()
+            .map(|pr| (pr.repo.as_str(), pr.number))
+            .collect()
+    }
+
+    #[test]
+    fn a_repo_that_failed_keeps_its_last_good_rows_and_their_unread_counts() {
+        let state = state_with_one_unread();
+
+        let effects = state.sync_succeeded(
+            without(vec![pr("acme/gadgets", 1, &[])], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            NOW_MS + 1,
+        );
+
+        let snapshot = &effects.snapshot;
+        assert_eq!(
+            numbers(snapshot),
+            [
+                ("acme/gadgets", 1),
+                ("acme/widgets", 7),
+                ("acme/widgets", 8)
+            ]
+        );
+        assert_eq!(unread_counts(snapshot), [0, 1, 0]);
+        assert_eq!(
+            snapshot.sync_error.as_deref(),
+            Some("Couldn't sync acme/widgets")
+        );
+        assert_eq!(snapshot.last_sync_at, Some(NOW_MS + 1));
+        assert!(!snapshot.syncing);
+    }
+
+    #[test]
+    fn several_repos_that_failed_are_counted_in_the_error() {
+        let state = PrState::default();
+        let effects = state.sync_succeeded(
+            without(vec![], &["acme/widgets", "acme/gadgets"]),
+            merged::CatchUp::default(),
+            NOW_MS,
+        );
+        assert_eq!(
+            effects.snapshot.sync_error.as_deref(),
+            Some("Couldn't sync 2 repos")
+        );
+    }
+
+    #[test]
+    fn a_repo_that_failed_before_it_ever_synced_shows_no_rows() {
+        let state = PrState::default();
+        let effects = state.sync_succeeded(
+            without(vec![pr("acme/gadgets", 1, &[])], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            NOW_MS,
+        );
+        assert_eq!(numbers(&effects.snapshot), [("acme/gadgets", 1)]);
+        assert!(effects.snapshot.has_synced);
+    }
+
+    #[test]
+    fn a_sync_that_reads_every_repo_again_clears_the_error() {
+        let state = state_with_one_unread();
+        state.sync_succeeded(
+            without(vec![], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            NOW_MS + 1,
+        );
+
+        let effects = state.sync_succeeded(
+            vec![pr("acme/widgets", 8, &[])],
+            merged::CatchUp::default(),
+            NOW_MS + 2,
+        );
+
+        assert_eq!(effects.snapshot.sync_error, None);
+        assert_eq!(numbers(&effects.snapshot), [("acme/widgets", 8)]);
+    }
+
+    #[test]
+    fn a_kept_row_keeps_its_turn_start_and_its_snooze_and_feeds_the_tray() {
+        let state = PrState::default();
+        let waiting = || {
+            vec![
+                yours(pr("acme/widgets", 7, &[])),
+                yours(pr("acme/widgets", 8, &[])),
+            ]
+        };
+        state.sync_succeeded(
+            vec![pr("acme/widgets", 7, &[]), pr("acme/widgets", 8, &[])],
+            merged::CatchUp::default(),
+            SYNC_1,
+        );
+        state.sync_succeeded(waiting(), merged::CatchUp::default(), SYNC_2);
+        state.snooze("acme/widgets#8", None);
+
+        let effects = state.sync_succeeded(
+            without(vec![], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            SYNC_3,
+        );
+
+        let since: Vec<Option<u64>> = effects
+            .snapshot
+            .prs
+            .iter()
+            .map(|pr| pr.turn_since)
+            .collect();
+        assert_eq!(since, [Some(SYNC_2), Some(SYNC_2)]);
+        assert_eq!(effects.snapshot.snoozed, ["acme/widgets#8"]);
+        assert_eq!(effects.tray_count, Some(1));
+        assert_eq!(effects.save_turns, None);
+        assert_eq!(effects.save_snoozes, None);
+    }
+
+    /// The catch-up is a separate read, so it can report the merge in a sync
+    /// that could not read the repo's open PRs.
+    #[test]
+    fn a_kept_row_leaves_when_its_pr_merged_and_never_removes_the_merged_entry() {
+        let state = PrState::default();
+        state.sync_succeeded(
+            vec![pr("acme/widgets", 7, &[]), pr("acme/widgets", 8, &[])],
+            merged::CatchUp::default(),
+            NOW_MS,
+        );
+        let merged_entry = merged::testing::entry("acme/widgets", 7, "2026-07-16T12:40:00Z");
+
+        let merged_now = state.sync_succeeded(
+            without(vec![], &["acme/widgets"]),
+            merging(vec![merged_entry.clone()]),
+            NOW_MS + 1,
+        );
+        assert_eq!(numbers(&merged_now.snapshot), [("acme/widgets", 8)]);
+        assert_eq!(
+            merged_now.snapshot.merged,
+            std::slice::from_ref(&merged_entry)
+        );
+
+        let still_failing = state.sync_succeeded(
+            without(vec![], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            NOW_MS + 2,
+        );
+        assert_eq!(numbers(&still_failing.snapshot), [("acme/widgets", 8)]);
+        assert_eq!(still_failing.snapshot.merged, [merged_entry]);
+        assert_eq!(still_failing.save_merged, None);
+    }
+
+    #[test]
+    fn a_kept_row_handed_to_copilot_stays_handed_over_and_comes_back_as_it_was() {
+        let state = fix_requested_state();
+
+        let kept = state.sync_succeeded(
+            without(vec![], &["acme/widgets"]),
+            merged::CatchUp::default(),
+            LAST_SYNC + 180_000,
+        );
+        assert!(is_fixing(&kept));
+        assert_eq!(kept.snapshot.prs[0].turn, Some(Turn::Theirs));
+        assert_eq!(kept.tray_count, Some(0));
+
+        let expired = state.expire(ASKED_AT + HOUR_MS);
+        assert!(!is_fixing(&expired));
+        assert_eq!(expired.snapshot.prs[0].turn, Some(Turn::Yours));
+        assert_eq!(expired.tray_count, Some(1));
     }
 }
