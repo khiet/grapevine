@@ -9436,6 +9436,23 @@ mod tests {
         assert_eq!(failing.failing_checks, vec!["build"]);
     }
 
+    /// The repo has failed by then, but a spent quota is no partial read.
+    #[test]
+    fn a_rate_limit_reading_a_failed_repos_check_detail_fails_the_fetch() {
+        let mut responses = three_widgets_with_pr_2_refused();
+        responses.push(answer(403, &[("x-ratelimit-reset", "4600")], json!({})));
+        let github = Canned::scripting_detail(responses);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]);
+
+        assert!(matches!(
+            fetched,
+            Err(GithubError::RateLimited {
+                reset_epoch_secs: Some(4600)
+            })
+        ));
+    }
+
     #[test]
     fn a_pr_gone_between_the_passes_has_no_row() {
         let pr = |n: u64| settled(&format!("PR_{n}"), n, json!({}));
