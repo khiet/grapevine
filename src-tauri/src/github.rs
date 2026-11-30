@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -45,9 +45,20 @@ pub struct RateLimit {
     pub reset_epoch_secs: Option<u64>,
 }
 
-/// PRs per page. GitHub caps connections at 100; 50 keeps the multi-repo
-/// query well under the node limit while rarely paginating.
-const PAGE_SIZE: usize = 50;
+/// PRs per page of one repo.
+const PAGE_SIZE: usize = 25;
+/// Open PRs one request may expect across its repos. GitHub caps the work a
+/// single query may use by how much PR data it carries, not by its repo
+/// count, and answers a query past the cap with null PR nodes.
+const MAX_PRS_PER_REQUEST: usize = 25;
+/// Page size for the one retry of a repo GitHub refused even on its own.
+const REFUSED_PAGE_SIZE: usize = 10;
+/// Requests one fetch of the open PRs may send, counting pagination, splits
+/// and retries, so no answer GitHub gives can keep a sync spinning.
+const MAX_REQUESTS_PER_SYNC: usize = 50;
+/// The `type` of the error GitHub puts on each node it would not compute
+/// because the query went past its resource limit.
+const RESOURCE_LIMITS_EXCEEDED: &str = "RESOURCE_LIMITS_EXCEEDED";
 
 /// Recent comments/reviews fetched per PR for unread counting. Older activity
 /// cannot be counted, so badges cap out on unusually busy PRs — acceptable,
@@ -388,6 +399,9 @@ struct GraphQlError {
     message: String,
     #[serde(rename = "type")]
     kind: Option<String>,
+    /// Where in `data` the error struck: response keys and list indexes.
+    #[serde(default)]
+    path: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -612,33 +626,44 @@ impl<T: Transport> Client<'_, T> {
         Ok(repos)
     }
 
-    async fn fetch_open_prs(&self, repos: &[String]) -> Result<FetchedPrs, GithubError> {
-        // (owner, name, resume cursor); repos drop out once fully fetched.
-        let mut pending: Vec<(String, String, Option<String>)> = repos
+    async fn fetch_open_prs(
+        &self,
+        repos: &[String],
+        expected: &HashMap<String, usize>,
+    ) -> Result<FetchedPrs, GithubError> {
+        let mut queue = plan_requests(repos, expected);
+        let searched_repos: Vec<String> = queue
             .iter()
-            .filter_map(|full| full.split_once('/'))
-            .map(|(owner, name)| (owner.to_string(), name.to_string(), None))
+            .flatten()
+            .map(|repo| format!("{}/{}", repo.owner, repo.name))
             .collect();
         let mut prs = Vec::new();
+        let mut failed_repos = Vec::new();
+        let mut open_counts = HashMap::new();
         let mut rate_limit = None;
         let mut viewer_id = None;
-        // The team-request search rides along with the repo pages. Outer
-        // `Some` while it has a page left to ask for; the inner value is the
-        // cursor to resume from. Nothing watched means nothing to search.
-        let mut team_search: Option<Option<String>> = (!pending.is_empty()).then_some(None);
+        // The team-request search rides along with the repo requests, from
+        // the first one on. Outer `Some` while it has a page left to ask
+        // for; the inner value is the cursor to resume from. Nothing watched
+        // means nothing to search.
+        let mut team_search: Option<Option<String>> = (!queue.is_empty()).then_some(None);
         let mut team_search_pages = 0;
         let mut team_requested: HashSet<String> = HashSet::new();
         // Whether the repo pages still ask if Copilot can be assigned.
         let mut ask_actors = true;
-        let searched_repos: Vec<String> = pending
-            .iter()
-            .map(|(owner, name, _)| format!("{owner}/{name}"))
-            .collect();
 
-        let mut rounds = 0;
-        while !pending.is_empty() || team_search.is_some() {
-            rounds += 1;
-            if rounds > 20 {
+        // One request at a time, never in parallel: GitHub asks for that, and
+        // counts concurrent requests against a secondary limit.
+        let mut requests = 0;
+        loop {
+            let request = match queue.pop_front() {
+                Some(request) => request,
+                // The search has pages left after the last repo answered.
+                None if team_search.is_some() => Vec::new(),
+                None => break,
+            };
+            requests += 1;
+            if requests > MAX_REQUESTS_PER_SYNC {
                 return Err(GithubError::Other(
                     "GitHub returned too many pages of pull requests.".into(),
                 ));
@@ -646,12 +671,13 @@ impl<T: Transport> Client<'_, T> {
             let mut query = String::from(
                 "query { viewer { login databaseId } rateLimit { remaining resetAt } ",
             );
-            for (i, (owner, name, cursor)) in pending.iter().enumerate() {
+            for (i, repo) in request.iter().enumerate() {
                 query.push_str(&repo_field(
                     &format!("r{i}"),
-                    owner,
-                    name,
-                    cursor.as_deref(),
+                    &repo.owner,
+                    &repo.name,
+                    repo.cursor.as_deref(),
+                    repo.page_size,
                     ask_actors,
                 ));
             }
@@ -663,11 +689,21 @@ impl<T: Transport> Client<'_, T> {
             let response = self.graphql(&query, json!({})).await?;
             // GitHub's merge estimates count from when it answered.
             let answered_at = crate::sync::now_epoch_ms();
+            let over_limit: Vec<&GraphQlError> = response
+                .errors
+                .iter()
+                .filter(|e| e.kind.as_deref() == Some(RESOURCE_LIMITS_EXCEEDED))
+                .collect();
             let Some(mut data) = response.data else {
+                if !over_limit.is_empty() && !request.is_empty() {
+                    let alone = request.len() == 1;
+                    retry_refused(request, alone, &mut queue, &mut failed_repos);
+                    continue;
+                }
                 let error = error_from_graphql(response.errors);
                 // GitHub refuses a whole query over one field it will not
-                // serve. The round is asked again without the extras, one at
-                // a time, so a token that cannot search or cannot list a
+                // serve. The request is sent again without the extras, one
+                // at a time, so a token that cannot search or cannot list a
                 // repo's actors still syncs: first the search, then the
                 // Copilot actors. A quota refusal is not about either, and
                 // asking again would only spend more of it.
@@ -677,24 +713,28 @@ impl<T: Transport> Client<'_, T> {
                 if team_search.is_some() {
                     team_search = None;
                     team_requested.clear();
-                    continue;
-                }
-                if ask_actors {
+                } else if ask_actors {
                     ask_actors = false;
-                    continue;
+                } else {
+                    return Err(error);
                 }
-                return Err(error);
+                // A request that carried only the search has nothing left
+                // to ask once the search is dropped.
+                if !request.is_empty() {
+                    queue.push_front(request);
+                }
+                continue;
             };
             if team_search.is_some() {
                 team_search_pages += 1;
                 // Stops at what GitHub search will page through at all, so
-                // the search can never run the fetch into the round limit.
+                // the search can never run the fetch into the request cap.
                 team_search = collect_team_requested(&data, &mut team_requested)
                     .filter(|_| team_search_pages < TEAM_SEARCH_MAX_PAGES)
                     .map(Some);
             }
-            // Later pages overwrite: the budget after the final request is the
-            // one the sync loop plans around.
+            // Later requests overwrite: the budget after the final request is
+            // the one the sync loop plans around.
             if let Some(limit) = collect_rate_limit(&data) {
                 rate_limit = Some(limit);
             }
@@ -708,19 +748,50 @@ impl<T: Transport> Client<'_, T> {
                 .and_then(Value::as_u64)
                 .or(viewer_id);
 
-            let mut still_pending = Vec::new();
-            for (i, (owner, name, _)) in pending.iter().enumerate() {
+            // Past its resource limit GitHub still answers `data`, with each
+            // PR node it would not compute, or the whole repo, replaced by
+            // null and an error naming where.
+            let named: HashSet<&str> = over_limit
+                .iter()
+                .filter_map(|e| e.path.first().and_then(Value::as_str))
+                .collect();
+            let whole_request = request.len() == 1;
+            let mut refused = Vec::new();
+            let mut unfinished = Vec::new();
+            for (i, mut repo) in request.into_iter().enumerate() {
                 let alias = format!("r{i}");
-                let Some(repo) = data.get_mut(alias.as_str()).filter(|v| !v.is_null()) else {
+                let answer = data.get_mut(alias.as_str()).filter(|v| !v.is_null());
+                if !over_limit.is_empty()
+                    && (named.contains(alias.as_str())
+                        || answer.as_deref().is_none_or(has_null_pr_node))
+                {
+                    refused.push(repo);
+                    continue;
+                }
+                // A repo that vanished or went out of the token's reach: it
+                // has no rows, and that is not a failure.
+                let Some(answer) = answer else {
+                    open_counts.insert(repo.full, 0);
                     continue;
                 };
-                self.add_check_detail(repo, owner, name, &mut rate_limit)
+                self.add_check_detail(answer, &repo.owner, &repo.name, &mut rate_limit)
                     .await?;
-                if let Some(cursor) = collect_repo_prs(repo, &viewer, answered_at, &mut prs) {
-                    still_pending.push((owner.clone(), name.clone(), Some(cursor)));
+                match collect_repo_prs(answer, &viewer, answered_at, &mut repo.rows) {
+                    Some(cursor) => {
+                        repo.cursor = Some(cursor);
+                        unfinished.push(repo);
+                    }
+                    None => {
+                        open_counts.insert(repo.full, repo.rows.len());
+                        prs.append(&mut repo.rows);
+                    }
                 }
             }
-            pending = still_pending;
+            // A further page is a full page to expect, so each goes alone.
+            for repo in unfinished.into_iter().rev() {
+                queue.push_front(vec![repo]);
+            }
+            retry_refused(refused, whole_request, &mut queue, &mut failed_repos);
         }
 
         for pr in &mut prs {
@@ -739,6 +810,8 @@ impl<T: Transport> Client<'_, T> {
         prs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(FetchedPrs {
             prs,
+            failed_repos,
+            open_counts,
             rate_limit,
             viewer_id,
         })
@@ -751,9 +824,10 @@ impl<T: Transport> Client<'_, T> {
     async fn fetch_open_prs_with_tasks(
         &self,
         repos: &[String],
+        expected: &HashMap<String, usize>,
         gate: &mut agent_tasks::Gate,
     ) -> Result<FetchedPrs, GithubError> {
-        let mut fetched = self.fetch_open_prs(repos).await?;
+        let mut fetched = self.fetch_open_prs(repos, expected).await?;
         // Without the viewer's id no task can be told to be theirs.
         if let Some(viewer_id) = fetched.viewer_id {
             match self.agent_tasks(gate).await {
@@ -1252,7 +1326,14 @@ fn collect_affiliated_page(data: &Value, out: &mut Vec<String>) -> Option<String
 
 /// A completed PR fetch plus the rate-limit budget GitHub reported with it.
 pub struct FetchedPrs {
+    /// Holds no row of a repo in `failed_repos`.
     pub prs: Vec<PullRequest>,
+    /// Watched repos GitHub would not serve in full, as the caller named
+    /// them.
+    pub failed_repos: Vec<String>,
+    /// How many open PRs each repo that answered has, keyed as the caller
+    /// named it. Feed it to the next fetch as `expected`.
+    pub open_counts: HashMap<String, usize>,
     pub rate_limit: Option<RateLimit>,
     /// The viewer's database id, which is how a Copilot task names its
     /// creator. `None` when no round answered it.
@@ -1260,19 +1341,25 @@ pub struct FetchedPrs {
 }
 
 /// Fetches open PRs for every `owner/name` in `repos` and classifies each into
-/// its popover section. All repos share one query as aliased `repository`
-/// fields; only repos spilling past [`PAGE_SIZE`] need a follow-up query.
+/// its popover section. Repos share a request, as aliased `repository`
+/// fields, while the open PRs `expected` of them (each repo's count at the
+/// last fetch; a repo missing from it counts as a full page) stay within
+/// [`MAX_PRS_PER_REQUEST`]. Requests go out one at a time.
 /// Vanished or inaccessible repos are skipped rather than failing the sync.
+/// A request GitHub refuses for its size is split and retried; a repo it
+/// refuses even alone is reported in `failed_repos` and the fetch succeeds
+/// without it.
 /// Each PR also gets the state of the viewer's Copilot task behind it, read
 /// in one more request that `gate` may hold back and that cannot fail the
 /// fetch.
 pub async fn fetch_open_prs(
     token: &str,
     repos: &[String],
+    expected: &HashMap<String, usize>,
     gate: &mut agent_tasks::Gate,
 ) -> Result<FetchedPrs, GithubError> {
     Client::live(token)
-        .fetch_open_prs_with_tasks(repos, gate)
+        .fetch_open_prs_with_tasks(repos, expected, gate)
         .await
 }
 
@@ -1702,10 +1789,100 @@ query($owner: String!, $name: String!, $number: Int!) { \
   } \
 }";
 
+/// One watched repo on its way through a fetch of the open PRs.
+struct RepoFetch {
+    /// The repo as the caller named it.
+    full: String,
+    owner: String,
+    name: String,
+    /// Where the next page starts; `None` for the first.
+    cursor: Option<String>,
+    page_size: usize,
+    /// Rows of the pages read so far. They count only once the last page is
+    /// in, so a repo refused partway contributes none.
+    rows: Vec<PullRequest>,
+}
+
+/// Groups `repos` into requests, in order, so that no request expects more
+/// than [`MAX_PRS_PER_REQUEST`] open PRs. A repo expecting more than that is
+/// alone in its request, and pages through.
+fn plan_requests(repos: &[String], expected: &HashMap<String, usize>) -> VecDeque<Vec<RepoFetch>> {
+    let mut requests: VecDeque<Vec<RepoFetch>> = VecDeque::new();
+    // What the last request can still take; `None` once it holds a repo
+    // that is past the cap by itself.
+    let mut room: Option<usize> = None;
+    for full in repos {
+        let Some((owner, name)) = full.split_once('/') else {
+            continue;
+        };
+        let repo = RepoFetch {
+            full: full.clone(),
+            owner: owner.to_string(),
+            name: name.to_string(),
+            cursor: None,
+            page_size: PAGE_SIZE,
+            rows: Vec::new(),
+        };
+        let expects = expected.get(full).copied().unwrap_or(PAGE_SIZE);
+        match (requests.back_mut(), room) {
+            (Some(request), Some(left)) if expects <= left => {
+                request.push(repo);
+                room = Some(left - expects);
+            }
+            _ => {
+                requests.push_back(vec![repo]);
+                room = MAX_PRS_PER_REQUEST.checked_sub(expects);
+            }
+        }
+    }
+    requests
+}
+
+/// Queues another try at the repos GitHub refused for the size of their
+/// request: in two halves, so repeated refusals end at one repo per request.
+/// `alone` says the refused request held a single repo; that repo gets one
+/// try at [`REFUSED_PAGE_SIZE`], and refused at that too it joins `failed`.
+fn retry_refused(
+    mut refused: Vec<RepoFetch>,
+    alone: bool,
+    queue: &mut VecDeque<Vec<RepoFetch>>,
+    failed: &mut Vec<String>,
+) {
+    if !alone {
+        let second = refused.split_off(refused.len().div_ceil(2));
+        for half in [second, refused] {
+            if !half.is_empty() {
+                queue.push_front(half);
+            }
+        }
+        return;
+    }
+    for mut repo in refused {
+        if repo.page_size > REFUSED_PAGE_SIZE {
+            repo.page_size = REFUSED_PAGE_SIZE;
+            queue.push_front(vec![repo]);
+        } else {
+            failed.push(repo.full);
+        }
+    }
+}
+
+/// Whether a repo's page holds a PR GitHub answered as null.
+fn has_null_pr_node(repo: &Value) -> bool {
+    list(repo, "/pullRequests/nodes").iter().any(Value::is_null)
+}
+
 /// One repo's page of open PRs. `copilot` adds the question of whether
 /// Copilot's cloud agent can be assigned in the repo; it is asked on every
 /// page, since each page's rows are built from that page alone.
-fn repo_field(alias: &str, owner: &str, name: &str, after: Option<&str>, copilot: bool) -> String {
+fn repo_field(
+    alias: &str,
+    owner: &str,
+    name: &str,
+    after: Option<&str>,
+    page_size: usize,
+    copilot: bool,
+) -> String {
     let after = after
         .map(|c| format!(", after: {}", json!(c)))
         .unwrap_or_default();
@@ -1724,7 +1901,7 @@ fn repo_field(alias: &str, owner: &str, name: &str, after: Option<&str>, copilot
            owner {{ avatarUrl }} \
            rebaseMergeAllowed viewerDefaultMergeMethod viewerPermission \
            {copilot}\
-           pullRequests(states: OPEN, first: {PAGE_SIZE}{after}, \
+           pullRequests(states: OPEN, first: {page_size}{after}, \
                         orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ \
              pageInfo {{ hasNextPage endCursor }} \
              nodes {{ \
@@ -1758,7 +1935,8 @@ fn repo_field(alias: &str, owner: &str, name: &str, after: Option<&str>, copilot
 }
 
 /// Appends one repo's page of PRs to `out`. Returns the cursor to resume
-/// from when the repo has further pages. `answered_at` is when GitHub
+/// from when the repo has further pages. A null node, which is how GitHub
+/// answers a PR it would not compute, is no PR and makes no row. `answered_at` is when GitHub
 /// answered for the page, in epoch ms.
 fn collect_repo_prs(
     repo: &Value,
@@ -1782,7 +1960,7 @@ fn collect_repo_prs(
     let nodes = repo
         .pointer("/pullRequests/nodes")
         .and_then(Value::as_array);
-    for node in nodes.into_iter().flatten() {
+    for node in nodes.into_iter().flatten().filter(|node| !node.is_null()) {
         let is_draft = node.get("isDraft").and_then(Value::as_bool) == Some(true);
         // Computed once and reused: `awaiting_review` is gated to Mine, so the
         // outgoing marker never lights up on a PR the viewer merely reviews.
@@ -2895,7 +3073,7 @@ mod tests {
 
     #[test]
     fn the_paged_query_asks_whether_the_base_branch_requires_thread_resolution() {
-        let query = repo_field("r0", "acme", "widgets", None, true);
+        let query = repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true);
         assert!(query.contains("refUpdateRule { requiresConversationResolution }"));
         assert!(query.contains("... on PullRequestParameters { requiredReviewThreadResolution }"));
     }
@@ -3594,7 +3772,7 @@ mod tests {
 
     #[test]
     fn the_paged_query_asks_for_the_viewers_latest_review() {
-        assert!(repo_field("r0", "acme", "widgets", None, true)
+        assert!(repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true)
             .contains("viewerLatestReview { state }"));
     }
 
@@ -3828,7 +4006,7 @@ mod tests {
 
     #[test]
     fn the_paged_query_asks_for_the_merge_estimate() {
-        let query = repo_field("r0", "acme", "widgets", None, true);
+        let query = repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true);
         assert!(query.contains("mergeQueueEntry { position estimatedTimeToMerge }"));
     }
 
@@ -3947,10 +4125,10 @@ mod tests {
 
     #[test]
     fn repo_field_quotes_arguments_and_resumes_from_a_cursor() {
-        let field = repo_field("r0", "acme", "widgets", Some("abc"), true);
+        let field = repo_field("r0", "acme", "widgets", Some("abc"), PAGE_SIZE, true);
         assert!(field.contains(r#"repository(owner: "acme", name: "widgets")"#));
         assert!(field.contains(r#"after: "abc""#));
-        assert!(!repo_field("r0", "acme", "widgets", None, true).contains("after:"));
+        assert!(!repo_field("r0", "acme", "widgets", None, PAGE_SIZE, true).contains("after:"));
     }
 
     /// `ownerAffiliations` defaults to [OWNER, COLLABORATOR]; if the query
@@ -4066,10 +4244,12 @@ mod tests {
             GraphQlError {
                 message: "something else".into(),
                 kind: None,
+                path: Vec::new(),
             },
             GraphQlError {
                 message: "API rate limit exceeded".into(),
                 kind: Some("RATE_LIMITED".into()),
+                path: Vec::new(),
             },
         ];
         assert_eq!(
@@ -4085,6 +4265,7 @@ mod tests {
         let errors = vec![GraphQlError {
             message: "Something exploded".into(),
             kind: Some("INTERNAL".into()),
+            path: Vec::new(),
         }];
         assert_eq!(
             error_from_graphql(errors),
@@ -4517,7 +4698,24 @@ mod tests {
 
     fn fetch_open(github: &Canned, repos: &[&str]) -> Result<FetchedPrs, GithubError> {
         let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
-        run(github.client().fetch_open_prs(&repos))
+        // Each repo had one open PR at the last fetch, so they share a
+        // request.
+        let expected = repos.iter().map(|repo| (repo.clone(), 1)).collect();
+        run(github.client().fetch_open_prs(&repos, &expected))
+    }
+
+    /// A fetch of `repos`, each with the open PR count the last fetch saw;
+    /// `None` is a repo never fetched.
+    fn fetch_expecting(
+        github: &Canned,
+        repos: &[(&str, Option<usize>)],
+    ) -> Result<FetchedPrs, GithubError> {
+        let names: Vec<String> = repos.iter().map(|(repo, _)| repo.to_string()).collect();
+        let expected = repos
+            .iter()
+            .filter_map(|(repo, count)| Some((repo.to_string(), (*count)?)))
+            .collect();
+        run(github.client().fetch_open_prs(&names, &expected))
     }
 
     /// (repo, number) of each fetched PR, in the order returned.
@@ -4588,9 +4786,9 @@ mod tests {
     }
 
     /// A repo that never stops reporting another page must not keep the sync
-    /// spinning: the fetch gives up after 20 requests.
+    /// spinning: the fetch gives up after 50 requests.
     #[test]
-    fn a_fetch_that_never_reaches_a_last_page_stops_after_twenty_rounds() {
+    fn a_fetch_that_never_reaches_a_last_page_stops_at_the_request_cap() {
         let endless = || {
             ok(prs_round(
                 5000,
@@ -4601,7 +4799,7 @@ mod tests {
                 )],
             ))
         };
-        let github = Canned::new((0..20).map(|_| endless()).collect());
+        let github = Canned::new((0..50).map(|_| endless()).collect());
 
         let result = fetch_open(&github, &["acme/widgets"]);
 
@@ -4611,7 +4809,297 @@ mod tests {
                 "GitHub returned too many pages of pull requests.".into()
             ))
         );
-        assert_eq!(github.request_count(), CATCH_UP_MAX_ROUNDS);
+        assert_eq!(github.request_count(), 50);
+    }
+
+    /// One repo's answer with a single open PR numbered `number`.
+    fn one_pr(repo: &str, number: u64) -> Value {
+        repo_named(repo, vec![pr_node(json!({ "number": number }))], None)
+    }
+
+    /// The repos a request asked for, in alias order.
+    fn asked_repos(github: &Canned, index: usize) -> Vec<String> {
+        let query = github.query(index);
+        query
+            .split("repository(owner: \"acme\", name: \"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_string())
+            .collect()
+    }
+
+    /// 10 + 10 fit a request and a third 10 does not; a repo never fetched
+    /// counts as a full page; 30 is past the cap, so nothing joins it.
+    #[test]
+    fn no_request_expects_more_than_twenty_five_open_prs() {
+        let github = Canned::new(vec![
+            ok(prs_round(
+                5000,
+                vec![one_pr("acme/a", 1), one_pr("acme/b", 2)],
+            )),
+            ok(prs_round(5000, vec![one_pr("acme/c", 3)])),
+            ok(prs_round(5000, vec![one_pr("acme/d", 4)])),
+            ok(prs_round(5000, vec![one_pr("acme/e", 5)])),
+            ok(prs_round(
+                5000,
+                vec![one_pr("acme/f", 6), one_pr("acme/g", 7)],
+            )),
+        ]);
+
+        let fetched = fetch_expecting(
+            &github,
+            &[
+                ("acme/a", Some(10)),
+                ("acme/b", Some(10)),
+                ("acme/c", Some(10)),
+                ("acme/d", None),
+                ("acme/e", Some(30)),
+                ("acme/f", Some(0)),
+                ("acme/g", Some(25)),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(fetched.prs.len(), 7);
+        assert_eq!(asked_repos(&github, 0), ["a", "b"]);
+        assert_eq!(asked_repos(&github, 1), ["c"]);
+        assert_eq!(asked_repos(&github, 2), ["d"]);
+        assert_eq!(asked_repos(&github, 3), ["e"]);
+        assert_eq!(asked_repos(&github, 4), ["f", "g"]);
+        assert_eq!(github.request_count(), 5);
+        assert!(github
+            .query(0)
+            .contains("pullRequests(states: OPEN, first: 25,"));
+    }
+
+    /// The counts are what the next fetch sizes its requests by.
+    #[test]
+    fn a_fetch_reports_how_many_open_prs_each_repo_has() {
+        let github = Canned::new(vec![
+            ok(prs_round(
+                5000,
+                vec![
+                    repo_named("acme/widgets", vec![pr_node(json!({}))], Some("w1")),
+                    repo_named("acme/gadgets", vec![], None),
+                ],
+            )),
+            ok(prs_round(
+                5000,
+                vec![repo_named("acme/widgets", vec![pr_node(json!({}))], None)],
+            )),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets", "acme/gadgets"]).unwrap();
+
+        assert_eq!(
+            fetched.open_counts,
+            HashMap::from([
+                ("acme/widgets".to_string(), 2),
+                ("acme/gadgets".to_string(), 0)
+            ])
+        );
+        assert!(fetched.failed_repos.is_empty());
+    }
+
+    /// GitHub's answer to a request past its resource limit: `data` as it
+    /// stands, nulls included, with an error on each of `paths`.
+    fn over_limit(data: Value, paths: Vec<Value>) -> HttpResponse {
+        let errors: Vec<Value> = paths
+            .into_iter()
+            .map(|path| {
+                json!({
+                    "type": "RESOURCE_LIMITS_EXCEEDED",
+                    "path": path,
+                    "message": "This query was aborted because it exceeded a resource limit."
+                })
+            })
+            .collect();
+        answer(200, &[], json!({ "data": data, "errors": errors }))
+    }
+
+    /// A repo answered with its one PR refused.
+    fn refused_repo(repo: &str) -> Value {
+        repo_named(repo, vec![Value::Null], None)
+    }
+
+    fn refused_path(alias: &str) -> Value {
+        json!([alias, "pullRequests", "nodes", 0])
+    }
+
+    /// The repos GitHub did answer keep their rows from the refused request;
+    /// only the refused ones are asked again.
+    #[test]
+    fn a_request_over_the_resource_limit_is_split_and_its_prs_still_sync() {
+        let github = Canned::new(vec![
+            over_limit(
+                prs_round(
+                    5000,
+                    vec![
+                        one_pr("acme/a", 1),
+                        refused_repo("acme/b"),
+                        Value::Null,
+                        refused_repo("acme/d"),
+                    ],
+                ),
+                vec![refused_path("r1"), json!(["r2"]), refused_path("r3")],
+            ),
+            // The refused three, in halves: b and c, then d.
+            over_limit(
+                prs_round(5000, vec![refused_repo("acme/b"), one_pr("acme/c", 3)]),
+                vec![refused_path("r0")],
+            ),
+            ok(prs_round(5000, vec![one_pr("acme/b", 2)])),
+            ok(prs_round(5000, vec![one_pr("acme/d", 4)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/a", "acme/b", "acme/c", "acme/d"]).unwrap();
+
+        let mut synced = rows(&fetched);
+        synced.sort();
+        assert_eq!(
+            synced,
+            [("acme/a", 1), ("acme/b", 2), ("acme/c", 3), ("acme/d", 4)]
+        );
+        assert!(fetched.failed_repos.is_empty());
+        assert_eq!(asked_repos(&github, 0), ["a", "b", "c", "d"]);
+        assert_eq!(asked_repos(&github, 1), ["b", "c"]);
+        assert_eq!(asked_repos(&github, 2), ["b"]);
+        assert_eq!(asked_repos(&github, 3), ["d"]);
+        assert_eq!(github.request_count(), 4);
+    }
+
+    #[test]
+    fn a_request_refused_with_no_data_at_all_is_split_too() {
+        let github = Canned::new(vec![
+            answer(
+                200,
+                &[],
+                json!({ "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." }] }),
+            ),
+            ok(prs_round(5000, vec![one_pr("acme/a", 1)])),
+            ok(prs_round(5000, vec![one_pr("acme/b", 2)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/a", "acme/b"]).unwrap();
+
+        assert_eq!(fetched.prs.len(), 2);
+        assert!(fetched.failed_repos.is_empty());
+        assert_eq!(asked_repos(&github, 1), ["a"]);
+        assert_eq!(asked_repos(&github, 2), ["b"]);
+    }
+
+    #[test]
+    fn a_repo_refused_on_its_own_is_asked_once_more_in_pages_of_ten() {
+        let github = Canned::new(vec![
+            over_limit(
+                prs_round(5000, vec![refused_repo("acme/widgets")]),
+                vec![refused_path("r0")],
+            ),
+            ok(prs_round(5000, vec![one_pr("acme/widgets", 7)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(rows(&fetched), vec![("acme/widgets", 7)]);
+        assert!(fetched.failed_repos.is_empty());
+        assert!(github
+            .query(0)
+            .contains("pullRequests(states: OPEN, first: 25,"));
+        assert!(github
+            .query(1)
+            .contains("pullRequests(states: OPEN, first: 10,"));
+    }
+
+    /// The repo failed for this sync only: the fetch goes on to the other
+    /// repos, and no count is reported for the one that failed.
+    #[test]
+    fn a_repo_refused_even_in_pages_of_ten_fails_without_failing_the_fetch() {
+        let refusal = || {
+            over_limit(
+                prs_round(5000, vec![refused_repo("acme/widgets")]),
+                vec![refused_path("r0")],
+            )
+        };
+        let github = Canned::new(vec![
+            refusal(),
+            refusal(),
+            ok(prs_round(4000, vec![one_pr("acme/gadgets", 2)])),
+        ]);
+
+        let fetched = fetch_expecting(
+            &github,
+            &[("acme/widgets", Some(20)), ("acme/gadgets", Some(20))],
+        )
+        .unwrap();
+
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+        assert_eq!(rows(&fetched), vec![("acme/gadgets", 2)]);
+        assert_eq!(
+            fetched.open_counts,
+            HashMap::from([("acme/gadgets".to_string(), 1)])
+        );
+        assert_eq!(github.request_count(), 3);
+    }
+
+    /// The rows of the pages that did answer would stand for the whole repo
+    /// and drop the rest of its PRs from the list.
+    #[test]
+    fn a_repo_refused_partway_through_its_pages_contributes_no_rows() {
+        let refusal = || {
+            over_limit(
+                prs_round(5000, vec![refused_repo("acme/widgets")]),
+                vec![refused_path("r0")],
+            )
+        };
+        let github = Canned::new(vec![
+            ok(prs_round(
+                5000,
+                vec![repo_named(
+                    "acme/widgets",
+                    vec![pr_node(json!({ "number": 1 }))],
+                    Some("w1"),
+                )],
+            )),
+            refusal(),
+            refusal(),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert!(fetched.prs.is_empty());
+        assert_eq!(fetched.failed_repos, ["acme/widgets"]);
+        assert!(github.query(2).contains(r#"first: 10, after: "w1""#));
+    }
+
+    /// Splits and retries count against the same cap as pages do.
+    #[test]
+    fn a_fetch_refused_over_and_over_stops_at_the_request_cap() {
+        let repos: Vec<String> = (0..30).map(|i| format!("acme/r{i}")).collect();
+        let names: Vec<&str> = repos.iter().map(String::as_str).collect();
+        // Every request is refused whole, whatever it asks for.
+        let refusal = || {
+            answer(
+                200,
+                &[],
+                json!({ "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Too much." }] }),
+            )
+        };
+        let github = Canned::new((0..50).map(|_| refusal()).collect());
+
+        let result = fetch_expecting(
+            &github,
+            &names
+                .iter()
+                .map(|name| (*name, Some(0)))
+                .collect::<Vec<_>>(),
+        );
+
+        assert_eq!(
+            result.err(),
+            Some(GithubError::Other(
+                "GitHub returned too many pages of pull requests.".into()
+            ))
+        );
+        assert_eq!(github.request_count(), 50);
     }
 
     /// GitHub answers a deleted or newly private repository with a null alias
@@ -4637,6 +5125,22 @@ mod tests {
 
         assert_eq!(rows(&fetched), vec![("acme/gadgets", 2)]);
         assert_eq!(github.request_count(), 1);
+    }
+
+    #[test]
+    fn a_null_pr_node_never_becomes_a_row() {
+        let github = Canned::new(vec![ok(prs_round(
+            5000,
+            vec![repo_named(
+                "acme/widgets",
+                vec![Value::Null, pr_node(json!({ "number": 2 }))],
+                None,
+            )],
+        ))]);
+
+        let fetched = fetch_open(&github, &["acme/widgets"]).unwrap();
+
+        assert_eq!(rows(&fetched), vec![("acme/widgets", 2)]);
     }
 
     /// The sync loop plans its next poll around the budget left after the
@@ -7359,9 +7863,11 @@ mod tests {
         github: &Canned,
         gate: &mut agent_tasks::Gate,
     ) -> Result<FetchedPrs, GithubError> {
-        run(github
-            .client()
-            .fetch_open_prs_with_tasks(&["acme/widgets".to_string()], gate))
+        run(github.client().fetch_open_prs_with_tasks(
+            &["acme/widgets".to_string()],
+            &HashMap::new(),
+            gate,
+        ))
     }
 
     /// The one PR of a sync that read `listed` as the viewer's tasks.
@@ -7564,9 +8070,11 @@ mod tests {
                 token: "another token",
                 ..github.client()
             };
-            let fetched = run(
-                other_token.fetch_open_prs_with_tasks(&["acme/widgets".to_string()], &mut gate)
-            )
+            let fetched = run(other_token.fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                &mut gate,
+            ))
             .unwrap();
             assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
         }
@@ -7596,9 +8104,11 @@ mod tests {
             ]);
             let mut gate = agent_tasks::Gate::default();
             let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-                run(github
-                    .client_at(now)
-                    .fetch_open_prs_with_tasks(&["acme/widgets".to_string()], gate))
+                run(github.client_at(now).fetch_open_prs_with_tasks(
+                    &["acme/widgets".to_string()],
+                    &HashMap::new(),
+                    gate,
+                ))
             };
 
             assert_untouched(fetch_at(|| 1_000, &mut gate));
@@ -7622,9 +8132,11 @@ mod tests {
         ]);
         let mut gate = agent_tasks::Gate::default();
         let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github
-                .client_at(now)
-                .fetch_open_prs_with_tasks(&["acme/widgets".to_string()], gate))
+            run(github.client_at(now).fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                gate,
+            ))
         };
 
         assert_untouched(fetch_at(|| 1_000, &mut gate));
@@ -7662,9 +8174,11 @@ mod tests {
         ]);
         let mut gate = agent_tasks::Gate::default();
         let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github
-                .client_at(now)
-                .fetch_open_prs_with_tasks(&["acme/widgets".to_string()], gate))
+            run(github.client_at(now).fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                gate,
+            ))
         };
 
         assert_untouched(fetch_at(|| 1_000, &mut gate));
@@ -7690,7 +8204,11 @@ mod tests {
                 token,
                 ..github.client()
             };
-            run(client.fetch_open_prs_with_tasks(&["acme/widgets".to_string()], &mut gate))
+            run(client.fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                &mut gate,
+            ))
         };
 
         assert_untouched(fetch_as("first"));
