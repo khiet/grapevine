@@ -8918,6 +8918,58 @@ mod tests {
         assert_eq!(github.request_count(), 5);
     }
 
+    /// A draft shows no check marks, so its running checks are no reason to
+    /// read it again.
+    #[test]
+    fn a_draft_with_checks_in_flight_is_answered_from_the_cache() {
+        let round = || {
+            widgets_round(vec![settled(
+                "PR_1",
+                1,
+                json!({ "isDraft": true, "commits": ci_commits("PENDING") }),
+            )])
+        };
+        let github = Canned::new(vec![round(), round()]);
+        let mut cache = DetailCache::default();
+        sync_on(&github, &mut cache);
+
+        sync_on(&github, &mut cache);
+
+        assert_eq!(github.detail_ids().len(), 1);
+    }
+
+    /// Which team a request names is the search's to say, every sync, so
+    /// the mark does not wait for the PR's detail to be read again.
+    #[test]
+    fn a_cached_pr_takes_its_team_request_from_this_syncs_search() {
+        let round = |hits: &[(&str, u64)]| {
+            ok(with_search(
+                prs_round(
+                    5000,
+                    vec![repo_named(
+                        "acme/widgets",
+                        vec![settled(
+                            "PR_1",
+                            1,
+                            json!({ "reviewRequests": team_request() }),
+                        )],
+                        None,
+                    )],
+                ),
+                hits,
+                None,
+            ))
+        };
+        let github = Canned::new(vec![round(&[]), round(&[("acme/widgets", 1)])]);
+        let mut cache = DetailCache::default();
+        assert!(!sync_on(&github, &mut cache).prs[0].team_review_requested);
+
+        let prs = sync_on(&github, &mut cache).prs;
+
+        assert_eq!(github.detail_ids().len(), 1);
+        assert!(prs[0].team_review_requested);
+    }
+
     /// The viewer's subscription moves no light field. The cache answers
     /// for it for ten minutes, and then every PR's detail is read again.
     #[test]
@@ -9157,6 +9209,8 @@ mod tests {
         assert_eq!(asked_ids(&github, 3), json!(["PR_4"]));
         assert_eq!(fetched.prs.len(), 4);
         assert!(fetched.failed_repos.is_empty());
+        // The budget the sync loop plans around is the one reported last.
+        assert_eq!(fetched.rate_limit.unwrap().remaining, 4990);
     }
 
     #[test]
