@@ -546,7 +546,7 @@ impl<T: Transport> Client<'_, T> {
             ));
         }
         let rate_limited = || GithubError::RateLimited {
-            reset_epoch_secs: graphql_quota_reset(&response.headers, (self.now_epoch_secs)()),
+            reset_epoch_secs: quota_reset(&response.headers, (self.now_epoch_secs)()),
         };
         // Both statuses are read as quota refusals, whichever limit sent them.
         if response.status == reqwest::StatusCode::FORBIDDEN
@@ -1030,7 +1030,7 @@ impl<T: Transport> Client<'_, T> {
                     || response.body.to_ascii_lowercase().contains("rate limit")));
         if out_of_budget {
             let now = (self.now_epoch_secs)();
-            let reset = rate_limit_reset(&response.headers, now)
+            let reset = quota_reset(&response.headers, now)
                 .unwrap_or(now + agent_tasks::UNDATED_RATE_LIMIT_WAIT_SECS);
             gate.wait_until(reset);
             return Err("rate limited".into());
@@ -1322,26 +1322,18 @@ fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-/// When the current quota window resets. `retry-after` counts seconds from
-/// `now_epoch_secs`; `x-ratelimit-reset` is already an absolute epoch.
-fn rate_limit_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
-    if let Some(wait) = header_u64(headers, "retry-after") {
-        return retry_after_deadline(wait, now_epoch_secs);
-    }
-    header_u64(headers, "x-ratelimit-reset")
-}
-
 /// The epoch a `retry-after` wait ends at; `None` for a wait too long to
 /// be a time at all.
 fn retry_after_deadline(wait_secs: u64, now_epoch_secs: u64) -> Option<u64> {
     now_epoch_secs.checked_add(wait_secs)
 }
 
-/// When a GraphQL quota refusal lifts, by GitHub's documented rule.
-/// `x-ratelimit-reset` rides every answer, so it times the refusal only
-/// when the primary quota is the one spent; a secondary limit without
-/// `retry-after` has no known end.
-fn graphql_quota_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
+/// When a quota refusal lifts, by the rule GitHub documents for REST and
+/// GraphQL alike. `retry-after` counts seconds from `now_epoch_secs`;
+/// `x-ratelimit-reset` is an absolute epoch that rides every answer, so it
+/// times the refusal only when the primary quota is the one spent. A
+/// secondary limit without `retry-after` has no known end.
+fn quota_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
     if let Some(wait) = header_u64(headers, "retry-after") {
         return retry_after_deadline(wait, now_epoch_secs);
     }
@@ -4632,41 +4624,6 @@ mod tests {
             );
         }
         map
-    }
-
-    /// `retry-after` is GitHub's instruction for this particular response, so
-    /// it outranks the standing `x-ratelimit-reset`.
-    #[test]
-    fn retry_after_is_read_as_seconds_from_now_and_outranks_the_reset_header() {
-        assert_eq!(
-            rate_limit_reset(&headers(&[("retry-after", "60")]), 1_000),
-            Some(1_060)
-        );
-        assert_eq!(
-            rate_limit_reset(
-                &headers(&[("retry-after", "60"), ("x-ratelimit-reset", "1784205296")]),
-                1_000
-            ),
-            Some(1_060)
-        );
-    }
-
-    #[test]
-    fn the_reset_header_is_read_as_an_absolute_epoch() {
-        assert_eq!(
-            rate_limit_reset(&headers(&[("x-ratelimit-reset", "1784205296")]), 1_000),
-            Some(1_784_205_296)
-        );
-    }
-
-    /// No reset time means the caller falls back to its own backoff.
-    #[test]
-    fn missing_or_unparsable_reset_headers_report_no_reset_time() {
-        assert_eq!(rate_limit_reset(&headers(&[]), 1_000), None);
-        assert_eq!(
-            rate_limit_reset(&headers(&[("x-ratelimit-reset", "soon")]), 1_000),
-            None
-        );
     }
 
     /// The popover shows this verbatim, so it must not leak the reset epoch.
@@ -8894,6 +8851,80 @@ mod tests {
 
         assert_untouched(fetch_at(|| 1_000, &mut gate));
         let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
+        assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
+    }
+
+    /// `x-ratelimit-reset` rides every answer, so with budget left it is the
+    /// primary window's reset, not the end of this limit.
+    #[test]
+    fn a_secondary_rate_limit_is_not_waited_out_until_the_primary_reset() {
+        let github = Canned::new(vec![
+            tasked_round(),
+            answer(
+                403,
+                &[
+                    ("x-ratelimit-remaining", "42"),
+                    ("x-ratelimit-reset", "1500"),
+                ],
+                json!({ "message": "You have exceeded a secondary rate limit." }),
+            ),
+            // Inside the minute: the PRs and nothing else.
+            tasked_round(),
+            tasked_round(),
+            tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
+        ]);
+        let mut gate = agent_tasks::Gate::default();
+        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
+            run(github.client_at(now).fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                &mut DetailCache::default(),
+                gate,
+            ))
+        };
+
+        assert_untouched(fetch_at(|| 1_000, &mut gate));
+        assert_untouched(fetch_at(|| 1_059, &mut gate));
+        assert_eq!(github.gets.lock().unwrap().len(), 1);
+
+        let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
+        assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
+    }
+
+    /// `retry-after` is GitHub's word on this answer, so it times the wait
+    /// even when the spent primary budget names another reset.
+    #[test]
+    fn retry_after_times_the_tasks_wait_over_a_spent_budget_s_reset() {
+        let github = Canned::new(vec![
+            tasked_round(),
+            answer(
+                403,
+                &[
+                    ("retry-after", "100"),
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "1500"),
+                ],
+                json!({ "message": "API rate limit exceeded" }),
+            ),
+            tasked_round(),
+            tasked_round(),
+            tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
+        ]);
+        let mut gate = agent_tasks::Gate::default();
+        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
+            run(github.client_at(now).fetch_open_prs_with_tasks(
+                &["acme/widgets".to_string()],
+                &HashMap::new(),
+                &mut DetailCache::default(),
+                gate,
+            ))
+        };
+
+        assert_untouched(fetch_at(|| 1_000, &mut gate));
+        assert_untouched(fetch_at(|| 1_099, &mut gate));
+        assert_eq!(github.gets.lock().unwrap().len(), 1);
+
+        let fetched = fetch_at(|| 1_100, &mut gate).unwrap();
         assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
     }
 
