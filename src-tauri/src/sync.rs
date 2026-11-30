@@ -1,10 +1,10 @@
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::{
-    agent_tasks, github,
+    github,
     github::{GithubError, PullRequest, RateLimit},
     keychain, merged,
     pr_state::{Effects, OpenPrs, PrState, Snapshot},
@@ -39,16 +39,9 @@ pub struct SyncState {
     /// Tells the poll loop's wait that the snoozes or the fix requests
     /// changed, so the expiry it is timing may no longer be the earliest.
     expiries_changed: Notify,
-    /// Whether a sync may ask GitHub for Copilot tasks. Only the sync loop
-    /// touches it, one sync at a time.
-    agent_tasks_gate: Mutex<agent_tasks::Gate>,
-    /// How many open PRs each watched repo had at the last sync, for the
-    /// repos that sync read. It sizes the next sync's requests. Only the
-    /// sync loop touches it, one sync at a time.
-    open_pr_counts: Mutex<HashMap<String, usize>>,
-    /// The PR detail the last syncs read, so the next asks only for what
-    /// changed. Only the sync loop touches it, one sync at a time.
-    detail_cache: Mutex<github::DetailCache>,
+    /// What one sync's fetch of the open PRs leaves for the next. Only the
+    /// sync loop locks it, for the length of that fetch.
+    carry_over: tokio::sync::Mutex<github::CarryOver>,
 }
 
 impl SyncState {
@@ -460,19 +453,13 @@ async fn fetch(app: &AppHandle) -> Result<Option<FetchResult>, GithubError> {
     // so the watermarks stay and the next sync reads the same merges again.
     let watermarks = app.state::<SyncState>().pr_state.merge_watermarks();
     let caught_up = github::fetch_merged_since(&token, &repos, &watermarks).await?;
-    // Taken out for the fetch and put back after: the lock cannot be held
-    // across the await.
-    let state = app.state::<SyncState>();
-    let mut gate = state.agent_tasks_gate.lock().unwrap().clone();
-    let expected = state.open_pr_counts.lock().unwrap().clone();
-    let mut cache = std::mem::take(&mut *state.detail_cache.lock().unwrap());
-    let fetched = github::fetch_open_prs(&token, &repos, &expected, &mut cache, &mut gate).await;
-    *state.agent_tasks_gate.lock().unwrap() = gate;
-    *state.detail_cache.lock().unwrap() = cache;
-    let fetched = fetched?;
-    // A repo that failed has no count, so the next sync expects a full page
-    // of it and gives it a request with no other open PRs expected in it.
-    *state.open_pr_counts.lock().unwrap() = fetched.open_counts;
+    let fetched = app
+        .state::<SyncState>()
+        .carry_over
+        .lock()
+        .await
+        .fetch_open_prs(&token, &repos)
+        .await?;
     Ok(Some(FetchResult {
         open: OpenPrs {
             prs: fetched.prs,
