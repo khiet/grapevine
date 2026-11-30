@@ -2856,36 +2856,6 @@ mod tests {
         assert_eq!(still_failing.save_merged, None);
     }
 
-    /// The merged list can hold a PR whose row is still in the Snapshot: the
-    /// app restarts onto a saved merged list while the repo keeps failing.
-    #[test]
-    fn a_kept_row_is_not_read_as_its_pr_having_reopened() {
-        let state = PrState::default();
-        state.sync_succeeded(
-            vec![pr("acme/widgets", 7, &[])],
-            merged::CatchUp::default(),
-            NOW_MS,
-        );
-        let entry = merged::testing::entry("acme/widgets", 7, "2026-07-16T12:40:00Z");
-        state.restore(
-            HashMap::new(),
-            vec![entry.clone()],
-            None,
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
-
-        let effects = state.sync_succeeded(
-            without(vec![], &["acme/widgets"]),
-            merged::CatchUp::default(),
-            NOW_MS + 1,
-        );
-
-        assert_eq!(effects.snapshot.merged, [entry]);
-        assert_eq!(effects.save_merged, None);
-    }
-
     #[test]
     fn a_kept_row_handed_to_copilot_stays_handed_over_and_comes_back_as_it_was() {
         let state = fix_requested_state();

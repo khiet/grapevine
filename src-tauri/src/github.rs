@@ -4869,6 +4869,64 @@ mod tests {
         assert!(github
             .query(0)
             .contains("pullRequests(states: OPEN, first: 25,"));
+        // The team-request search rides the first request and, with no
+        // further page of its own, no other.
+        assert!(github.query(0).contains("search("));
+        assert!(!github.query(1).contains("search("));
+    }
+
+    /// Each further page is a full page to expect, so two repos that both
+    /// turn out to have one are not asked for theirs together.
+    #[test]
+    fn repos_with_more_pages_are_each_resumed_in_a_request_of_their_own() {
+        let page = |repo: &str, number: u64, next: Option<&str>| {
+            repo_named(repo, vec![pr_node(json!({ "number": number }))], next)
+        };
+        let github = Canned::new(vec![
+            ok(prs_round(
+                5000,
+                vec![
+                    page("acme/widgets", 1, Some("w1")),
+                    page("acme/gadgets", 2, Some("g1")),
+                ],
+            )),
+            ok(prs_round(5000, vec![page("acme/widgets", 3, None)])),
+            ok(prs_round(5000, vec![page("acme/gadgets", 4, None)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/widgets", "acme/gadgets"]).unwrap();
+
+        assert_eq!(fetched.prs.len(), 4);
+        assert_eq!(asked_repos(&github, 1), ["widgets"]);
+        assert!(github.query(1).contains(r#"after: "w1""#));
+        assert_eq!(asked_repos(&github, 2), ["gadgets"]);
+        assert!(github.query(2).contains(r#"after: "g1""#));
+    }
+
+    /// A null repo in a refused request may be refused or gone; asked again
+    /// alone, GitHub says which, and a repo that is gone is no failure.
+    #[test]
+    fn a_vanished_repo_in_a_refused_request_is_skipped_once_asked_alone() {
+        let github = Canned::new(vec![
+            over_limit(
+                prs_round(5000, vec![Value::Null, refused_repo("acme/widgets")]),
+                vec![refused_path("r1")],
+            ),
+            answer(
+                200,
+                &[],
+                json!({
+                    "data": prs_round(5000, vec![Value::Null]),
+                    "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository." }]
+                }),
+            ),
+            ok(prs_round(5000, vec![one_pr("acme/widgets", 7)])),
+        ]);
+
+        let fetched = fetch_open(&github, &["acme/gone", "acme/widgets"]).unwrap();
+
+        assert_eq!(rows(&fetched), vec![("acme/widgets", 7)]);
+        assert!(fetched.failed_repos.is_empty());
     }
 
     /// The counts are what the next fetch sizes its requests by.
