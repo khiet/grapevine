@@ -8858,37 +8858,41 @@ mod tests {
     /// primary window's reset, not the end of this limit.
     #[test]
     fn a_secondary_rate_limit_is_not_waited_out_until_the_primary_reset() {
-        let github = Canned::new(vec![
-            tasked_round(),
-            answer(
-                403,
-                &[
-                    ("x-ratelimit-remaining", "42"),
-                    ("x-ratelimit-reset", "1500"),
-                ],
-                json!({ "message": "You have exceeded a secondary rate limit." }),
-            ),
-            // Inside the minute: the PRs and nothing else.
-            tasked_round(),
-            tasked_round(),
-            tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
-        ]);
-        let mut gate = agent_tasks::Gate::default();
-        let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
-            run(github.client_at(now).fetch_open_prs_with_tasks(
-                &["acme/widgets".to_string()],
-                &HashMap::new(),
-                &mut DetailCache::default(),
-                gate,
-            ))
-        };
+        let budget_left: &[(&str, &str)] = &[
+            ("x-ratelimit-remaining", "42"),
+            ("x-ratelimit-reset", "1500"),
+        ];
+        let budget_unsaid: &[(&str, &str)] = &[("x-ratelimit-reset", "1500")];
+        for sent in [budget_left, budget_unsaid] {
+            let github = Canned::new(vec![
+                tasked_round(),
+                answer(
+                    403,
+                    sent,
+                    json!({ "message": "You have exceeded a secondary rate limit." }),
+                ),
+                // Inside the minute: the PRs and nothing else.
+                tasked_round(),
+                tasked_round(),
+                tasks(vec![task(PULL_ID, "failed", TASK_T1)]),
+            ]);
+            let mut gate = agent_tasks::Gate::default();
+            let fetch_at = |now: fn() -> u64, gate: &mut agent_tasks::Gate| {
+                run(github.client_at(now).fetch_open_prs_with_tasks(
+                    &["acme/widgets".to_string()],
+                    &HashMap::new(),
+                    &mut DetailCache::default(),
+                    gate,
+                ))
+            };
 
-        assert_untouched(fetch_at(|| 1_000, &mut gate));
-        assert_untouched(fetch_at(|| 1_059, &mut gate));
-        assert_eq!(github.gets.lock().unwrap().len(), 1);
+            assert_untouched(fetch_at(|| 1_000, &mut gate));
+            assert_untouched(fetch_at(|| 1_059, &mut gate));
+            assert_eq!(github.gets.lock().unwrap().len(), 1);
 
-        let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
-        assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
+            let fetched = fetch_at(|| 1_060, &mut gate).unwrap();
+            assert_eq!(fetched.prs[0].agent_task, Some(AgentTask::Failed));
+        }
     }
 
     /// `retry-after` is GitHub's word on this answer, so it times the wait
