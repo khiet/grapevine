@@ -157,9 +157,10 @@ impl Gate {
     }
 }
 
-/// Stands in for the token so the gate holds no secret. Compared within one
-/// run of the app only, which is all the default hasher is stable for.
-fn fingerprint(token: &str) -> u64 {
+/// Stands in for the token so nothing that remembers one holds a secret.
+/// Compared within one run of the app only, which is all the default hasher
+/// is stable for.
+pub fn fingerprint(token: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     token.hash(&mut hasher);
     hasher.finish()

@@ -13,8 +13,9 @@ use crate::{
 };
 
 /// Remaining GraphQL budget under which the loop stops syncing until the
-/// window resets. A sync costs about 7 points per watched repo out of
-/// 5000/hour, so this leaves a little to whatever else shares the token.
+/// window resets. A sync that reads every PR's detail costs about 7 points
+/// per watched repo out of 5000/hour, so this leaves a little to whatever
+/// else shares the token.
 const RATE_LIMIT_RESERVE: u64 = 100;
 /// First retry delay after a failed sync; doubles per consecutive failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(15);
@@ -45,6 +46,9 @@ pub struct SyncState {
     /// repos that sync read. It sizes the next sync's requests. Only the
     /// sync loop touches it, one sync at a time.
     open_pr_counts: Mutex<HashMap<String, usize>>,
+    /// The PR detail the last syncs read, so the next asks only for what
+    /// changed. Only the sync loop touches it, one sync at a time.
+    detail_cache: Mutex<github::DetailCache>,
 }
 
 impl SyncState {
@@ -461,8 +465,10 @@ async fn fetch(app: &AppHandle) -> Result<Option<FetchResult>, GithubError> {
     let state = app.state::<SyncState>();
     let mut gate = state.agent_tasks_gate.lock().unwrap().clone();
     let expected = state.open_pr_counts.lock().unwrap().clone();
-    let fetched = github::fetch_open_prs(&token, &repos, &expected, &mut gate).await;
+    let mut cache = std::mem::take(&mut *state.detail_cache.lock().unwrap());
+    let fetched = github::fetch_open_prs(&token, &repos, &expected, &mut cache, &mut gate).await;
     *state.agent_tasks_gate.lock().unwrap() = gate;
+    *state.detail_cache.lock().unwrap() = cache;
     let fetched = fetched?;
     // A repo that failed has no count, so the next sync expects a full page
     // of it and gives it a request with no other open PRs expected in it.
