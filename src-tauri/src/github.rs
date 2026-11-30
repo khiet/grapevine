@@ -545,7 +545,6 @@ impl<T: Transport> Client<'_, T> {
                 "GitHub rejected the token. Check that it is valid and not expired.".into(),
             ));
         }
-        // Called only once the answer is known to be a quota refusal.
         let rate_limited = || GithubError::RateLimited {
             reset_epoch_secs: graphql_quota_reset(&response.headers, (self.now_epoch_secs)()),
         };
@@ -1315,7 +1314,7 @@ impl<T: Transport> Client<'_, T> {
     }
 }
 
-/// A header holding a whole number, as the quota headers do.
+/// `None` for a header that is missing or not a whole number alike.
 fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
     headers
         .get(name)
@@ -1326,10 +1325,16 @@ fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
 /// When the current quota window resets. `retry-after` counts seconds from
 /// `now_epoch_secs`; `x-ratelimit-reset` is already an absolute epoch.
 fn rate_limit_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
-    if let Some(seconds) = header_u64(headers, "retry-after") {
-        return Some(now_epoch_secs + seconds);
+    if let Some(wait) = header_u64(headers, "retry-after") {
+        return retry_after_deadline(wait, now_epoch_secs);
     }
     header_u64(headers, "x-ratelimit-reset")
+}
+
+/// The epoch a `retry-after` wait ends at; `None` for a wait too long to
+/// be a time at all.
+fn retry_after_deadline(wait_secs: u64, now_epoch_secs: u64) -> Option<u64> {
+    now_epoch_secs.checked_add(wait_secs)
 }
 
 /// When a GraphQL quota refusal lifts, by GitHub's documented rule.
@@ -1337,8 +1342,8 @@ fn rate_limit_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -
 /// when the primary quota is the one spent; a secondary limit without
 /// `retry-after` has no known end.
 fn graphql_quota_reset(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Option<u64> {
-    if let Some(seconds) = header_u64(headers, "retry-after") {
-        return Some(now_epoch_secs + seconds);
+    if let Some(wait) = header_u64(headers, "retry-after") {
+        return retry_after_deadline(wait, now_epoch_secs);
     }
     if header_u64(headers, "x-ratelimit-remaining") != Some(0) {
         return None;
@@ -7414,14 +7419,7 @@ mod tests {
     /// failure.
     #[test]
     fn a_graphql_rate_limit_refusal_fails_the_fetch_as_rate_limited() {
-        let github = Canned::new(vec![answer(
-            200,
-            &[],
-            json!({
-                "data": null,
-                "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }]
-            }),
-        )]);
+        let github = Canned::new(vec![rate_limited_with(&[])]);
 
         let result = fetch_open(&github, &["acme/widgets"]);
 
@@ -7436,8 +7434,13 @@ mod tests {
     /// GitHub's answer to a query its quota refuses: HTTP 200, whatever the
     /// headers say of the window.
     fn rate_limited_with(header_pairs: &[(&str, &str)]) -> HttpResponse {
+        rate_limited_as(200, header_pairs)
+    }
+
+    /// A quota refusal sent with `status`.
+    fn rate_limited_as(status: u16, header_pairs: &[(&str, &str)]) -> HttpResponse {
         answer(
-            200,
+            status,
             header_pairs,
             json!({
                 "data": null,
@@ -7486,13 +7489,16 @@ mod tests {
 
     /// The canned clock reads 1000.
     #[test]
-    fn retry_after_times_a_graphql_refusal_whatever_the_other_headers_say() {
-        for remaining in ["0", "4000"] {
-            let github = Canned::new(vec![rate_limited_with(&[
-                ("retry-after", "60"),
-                ("x-ratelimit-remaining", remaining),
-                ("x-ratelimit-reset", "1784205296"),
-            ])]);
+    fn retry_after_times_a_refusal_whatever_its_status_and_other_headers_say() {
+        for (status, remaining) in [(200, "0"), (200, "4000"), (403, "0"), (429, "4000")] {
+            let github = Canned::new(vec![rate_limited_as(
+                status,
+                &[
+                    ("retry-after", "60"),
+                    ("x-ratelimit-remaining", remaining),
+                    ("x-ratelimit-reset", "1784205296"),
+                ],
+            )]);
 
             let result = fetch_open(&github, &["acme/widgets"]);
 
@@ -7501,7 +7507,7 @@ mod tests {
                 Some(GithubError::RateLimited {
                     reset_epoch_secs: Some(1_060)
                 }),
-                "remaining: {remaining}"
+                "status: {status}, remaining: {remaining}"
             );
         }
     }
