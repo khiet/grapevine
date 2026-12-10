@@ -2057,8 +2057,8 @@ fn collect_team_requested(data: &Value, out: &mut HashSet<String>) -> Option<Str
 /// the older commit `StatusContext`s, so both fragments are needed; dropping
 /// either makes its checks invisible rather than passing.
 ///
-/// A `CheckRun` also carries what [`latest_runs`] tells a check's runs apart
-/// and orders them by.
+/// A `CheckRun` also carries its `databaseId` and check suite, which
+/// [`latest_runs`] needs to find a check's newest run.
 const CHECK_DETAIL_QUERY: &str = "\
 query($owner: String!, $name: String!, $number: Int!) { \
   rateLimit { remaining resetAt } \
@@ -2759,7 +2759,7 @@ fn check_outcome(context: &Value) -> CheckOutcome {
     }
 }
 
-/// What makes two check runs runs of the same check.
+/// What two runs of one check share.
 #[derive(PartialEq, Eq, Hash)]
 enum CheckIdentity {
     /// A workflow's job. The same job name in another workflow, or run for
@@ -3840,9 +3840,9 @@ mod tests {
         run
     }
 
-    /// Editing a PR re-triggers its workflows on the same head commit, and
-    /// GitHub lists every run in no particular order. Its merge box reads
-    /// only the newest, so the row must too.
+    /// A workflow re-triggered on the same head commit leaves its older runs
+    /// listed, in no particular order. GitHub's merge box reads only the
+    /// newest, so the row must too.
     #[test]
     fn a_failed_run_superseded_by_a_newer_pass_raises_nothing() {
         let pr = row(json!({ "commits": checked_commits(
