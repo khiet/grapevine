@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.2](https://github.com/khiet/grapevine/compare/grapevine-v0.19.1...grapevine-v0.19.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* read only the latest run of each check for the CI state ([#190](https://github.com/khiet/grapevine/issues/190)) ([ec42920](https://github.com/khiet/grapevine/commit/ec42920da4ec993c8bc551a1f2d193e4d6b1cb71)), closes [#189](https://github.com/khiet/grapevine/issues/189)
+
 ## [0.19.1](https://github.com/khiet/grapevine/compare/grapevine-v0.19.0...grapevine-v0.19.1) (2026-11-30)
 
 
