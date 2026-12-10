@@ -3870,6 +3870,21 @@ mod tests {
         assert_eq!(pr.failing_checks, vec!["build"]);
     }
 
+    /// A workflow set to run on both a push and a pull request runs twice on
+    /// one head commit, and GitHub shows the two as separate checks.
+    #[test]
+    fn a_newer_run_for_another_trigger_event_supersedes_nothing() {
+        let mut on_push = run_of("Deploy Test", "build", 2, Some("SUCCESS"));
+        on_push["checkSuite"]["workflowRun"]["event"] = json!("push");
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![run_of("Deploy Test", "build", 1, Some("FAILURE")), on_push],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["build"]);
+    }
+
     #[test]
     fn checks_past_the_fetched_page_mark_the_failing_list_truncated() {
         let pr = row(json!({ "commits": checked_commits(
