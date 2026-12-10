@@ -2759,43 +2759,69 @@ fn check_outcome(context: &Value) -> CheckOutcome {
     }
 }
 
-/// The contexts that still speak for their check: of the runs of one check,
-/// only the newest. GitHub lists every run made on the head commit, a
-/// re-triggered workflow's old ones included and in no useful order, while
-/// its merge box reads the newest alone.
+/// What makes two check runs runs of the same check.
+#[derive(PartialEq, Eq, Hash)]
+enum CheckIdentity {
+    /// A workflow's job. The same job name in another workflow, or run for
+    /// another trigger event, is another check, as GitHub lists them.
+    Workflow {
+        name: Option<String>,
+        workflow: String,
+        event: Option<String>,
+    },
+    /// A check an app reports outside any workflow.
+    App {
+        name: Option<String>,
+        app: Option<String>,
+    },
+}
+
+fn check_identity(run: &Value) -> CheckIdentity {
+    let text = |pointer: &str| {
+        run.pointer(pointer)
+            .and_then(Value::as_str)
+            .map(String::from)
+    };
+    let name = text("/name");
+    match text("/checkSuite/workflowRun/workflow/name") {
+        Some(workflow) => CheckIdentity::Workflow {
+            name,
+            workflow,
+            event: text("/checkSuite/workflowRun/event"),
+        },
+        None => CheckIdentity::App {
+            name,
+            app: text("/checkSuite/app/slug"),
+        },
+    }
+}
+
+/// The contexts that still speak for their check: of the runs of one check
+/// (see [`CheckIdentity`]), only the newest. GitHub lists every run made on
+/// the head commit, a re-triggered workflow's old ones included and in no
+/// useful order, while its merge box reads the newest alone.
 ///
-/// Two runs are the same check when they share a name, app, workflow and
-/// trigger event; the same job name in another workflow is another check.
 /// The newest is the one with the highest `databaseId`, which GitHub hands
 /// out in creation order and, unlike a start time, a queued run already has.
 /// A context without one (a `StatusContext`) cannot be ordered and stands.
 ///
-/// Each check keeps the place of its first listed run.
+/// Only the runs in `nodes` are compared, so a run whose successor sits past
+/// a truncated page still stands.
 fn latest_runs(nodes: &[Value]) -> Vec<&Value> {
-    let text =
-        |c: &'_ Value, pointer: &str| c.pointer(pointer).and_then(Value::as_str).map(String::from);
-    let mut place = HashMap::new();
-    let mut latest: Vec<(Option<u64>, &Value)> = Vec::new();
+    let run_id = |context: &Value| context.get("databaseId").and_then(Value::as_u64);
+    let mut newest: HashMap<CheckIdentity, u64> = HashMap::new();
     for context in nodes {
-        let id = context.get("databaseId").and_then(Value::as_u64);
-        if id.is_none() {
-            latest.push((id, context));
-            continue;
-        }
-        let check = (
-            text(context, "/name"),
-            text(context, "/checkSuite/app/slug"),
-            text(context, "/checkSuite/workflowRun/workflow/name"),
-            text(context, "/checkSuite/workflowRun/event"),
-        );
-        let at = *place.entry(check).or_insert(latest.len());
-        match latest.get_mut(at) {
-            Some(kept) if kept.0 < id => *kept = (id, context),
-            Some(_) => {}
-            None => latest.push((id, context)),
+        if let Some(id) = run_id(context) {
+            let seen = newest.entry(check_identity(context)).or_insert(id);
+            *seen = (*seen).max(id);
         }
     }
-    latest.into_iter().map(|(_, context)| context).collect()
+    nodes
+        .iter()
+        .filter(|context| {
+            run_id(context).is_none_or(|id| newest.get(&check_identity(context)) == Some(&id))
+        })
+        .collect()
 }
 
 /// Reads the head commit's checks, counting only the ones that gate the
@@ -3806,6 +3832,14 @@ mod tests {
         run
     }
 
+    /// One run of a check that `app` reports outside any workflow.
+    fn app_run(app: &str, name: &str, id: u64, conclusion: Option<&str>) -> Value {
+        let mut run = check_run(name, conclusion, true);
+        run["databaseId"] = json!(id);
+        run["checkSuite"] = json!({ "app": { "slug": app }, "workflowRun": null });
+        run
+    }
+
     /// Editing a PR re-triggers its workflows on the same head commit, and
     /// GitHub lists every run in no particular order. Its merge box reads
     /// only the newest, so the row must too.
@@ -3879,6 +3913,34 @@ mod tests {
         let pr = row(json!({ "commits": checked_commits(
             "FAILURE",
             vec![run_of("Deploy Test", "build", 1, Some("FAILURE")), on_push],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["build"]);
+    }
+
+    #[test]
+    fn an_app_check_reported_again_is_read_from_its_newest_run() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                app_run("circleci", "build", 1, Some("FAILURE")),
+                app_run("circleci", "build", 2, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, Vec::new());
+        assert_eq!(pr.failing_checks, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_newer_run_from_another_app_supersedes_nothing() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                app_run("circleci", "build", 1, Some("FAILURE")),
+                app_run("buildkite", "build", 2, Some("SUCCESS")),
+            ],
             false,
         ) }));
         assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
