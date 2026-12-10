@@ -2056,6 +2056,9 @@ fn collect_team_requested(data: &Value, out: &mut HashSet<String>) -> Option<Str
 /// The rollup mixes two kinds of check, GitHub Actions-style `CheckRun`s and
 /// the older commit `StatusContext`s, so both fragments are needed; dropping
 /// either makes its checks invisible rather than passing.
+///
+/// A `CheckRun` also carries its `databaseId` and check suite, which
+/// [`latest_runs`] needs to find a check's newest run.
 const CHECK_DETAIL_QUERY: &str = "\
 query($owner: String!, $name: String!, $number: Int!) { \
   rateLimit { remaining resetAt } \
@@ -2070,7 +2073,11 @@ query($owner: String!, $name: String!, $number: Int!) { \
         contexts(first: 100) { \
           pageInfo { hasNextPage } \
           nodes { \
-            ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } \
+            ... on CheckRun { \
+              name status conclusion isRequired(pullRequestNumber: $number) \
+              databaseId \
+              checkSuite { app { slug } workflowRun { event workflow { name } } } \
+            } \
             ... on StatusContext { context state isRequired(pullRequestNumber: $number) } \
           } \
         } \
@@ -2752,11 +2759,77 @@ fn check_outcome(context: &Value) -> CheckOutcome {
     }
 }
 
+/// What two runs of one check share.
+#[derive(PartialEq, Eq, Hash)]
+enum CheckIdentity {
+    /// A workflow's job. The same job name in another workflow, or run for
+    /// another trigger event, is another check, as GitHub lists them.
+    Workflow {
+        name: Option<String>,
+        workflow: String,
+        event: Option<String>,
+    },
+    /// A check an app reports outside any workflow.
+    App {
+        name: Option<String>,
+        app: Option<String>,
+    },
+}
+
+fn check_identity(run: &Value) -> CheckIdentity {
+    let text = |pointer: &str| {
+        run.pointer(pointer)
+            .and_then(Value::as_str)
+            .map(String::from)
+    };
+    let name = text("/name");
+    match text("/checkSuite/workflowRun/workflow/name") {
+        Some(workflow) => CheckIdentity::Workflow {
+            name,
+            workflow,
+            event: text("/checkSuite/workflowRun/event"),
+        },
+        None => CheckIdentity::App {
+            name,
+            app: text("/checkSuite/app/slug"),
+        },
+    }
+}
+
+/// The contexts that still speak for their check: of the runs of one check
+/// (see [`CheckIdentity`]), only the newest. GitHub lists every run made on
+/// the head commit, a re-triggered workflow's old ones included and in no
+/// useful order, while its merge box reads the newest alone.
+///
+/// The newest is the one with the highest `databaseId`, which GitHub hands
+/// out in creation order and, unlike a start time, a queued run already has.
+/// A context without one (a `StatusContext`) cannot be ordered and stands.
+///
+/// Only the runs in `nodes` are compared, so a run whose successor sits past
+/// a truncated page still stands.
+fn latest_runs(nodes: &[Value]) -> Vec<&Value> {
+    let run_id = |context: &Value| context.get("databaseId").and_then(Value::as_u64);
+    let mut newest: HashMap<CheckIdentity, u64> = HashMap::new();
+    for context in nodes {
+        if let Some(id) = run_id(context) {
+            let seen = newest.entry(check_identity(context)).or_insert(id);
+            *seen = (*seen).max(id);
+        }
+    }
+    nodes
+        .iter()
+        .filter(|context| {
+            run_id(context).is_none_or(|id| newest.get(&check_identity(context)) == Some(&id))
+        })
+        .collect()
+}
+
 /// Reads the head commit's checks, counting only the ones that gate the
 /// merge: the required checks, or every check when none of those read is
 /// marked required, where the rollup's "any failure fails" is all there is
 /// to go on. An optional check listed beside a required one never counts,
-/// failed or running.
+/// failed or running. Nor does a run a newer one superseded (see
+/// [`latest_runs`]).
 ///
 /// The individual checks are on the node only once
 /// [`Client::add_check_detail`] has put them there. Without them the rollup
@@ -2784,12 +2857,12 @@ fn checks_for(node: &Value) -> Checks {
         .and_then(Value::as_bool)
         == Some(true);
     let required = |c: &Value| c.get("isRequired").and_then(Value::as_bool) == Some(true);
-    let nodes = list(contexts, "/nodes");
-    let any_required = nodes.iter().any(required);
+    let nodes = latest_runs(list(contexts, "/nodes"));
+    let any_required = nodes.iter().any(|c| required(c));
     let mut failing = Vec::new();
     let mut failed = false;
     let mut pending = false;
-    for context in nodes.iter().filter(|c| !any_required || required(c)) {
+    for context in nodes.into_iter().filter(|c| !any_required || required(c)) {
         match check_outcome(context) {
             CheckOutcome::Failed => {
                 failed = true;
@@ -3745,6 +3818,133 @@ mod tests {
         ) }));
         assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
         assert!(!pr.checks_running);
+    }
+
+    /// One run of an Actions check: `id` is the check run's `databaseId`,
+    /// which grows with each run GitHub creates.
+    fn run_of(workflow: &str, name: &str, id: u64, conclusion: Option<&str>) -> Value {
+        let mut run = check_run(name, conclusion, true);
+        run["databaseId"] = json!(id);
+        run["checkSuite"] = json!({
+            "app": { "slug": "github-actions" },
+            "workflowRun": { "event": "pull_request", "workflow": { "name": workflow } }
+        });
+        run
+    }
+
+    /// One run of a check that `app` reports outside any workflow.
+    fn app_run(app: &str, name: &str, id: u64, conclusion: Option<&str>) -> Value {
+        let mut run = check_run(name, conclusion, true);
+        run["databaseId"] = json!(id);
+        run["checkSuite"] = json!({ "app": { "slug": app }, "workflowRun": null });
+        run
+    }
+
+    /// A workflow re-triggered on the same head commit leaves its older runs
+    /// listed, in no particular order. GitHub's merge box reads only the
+    /// newest, so the row must too.
+    #[test]
+    fn a_failed_run_superseded_by_a_newer_pass_raises_nothing() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                run_of("Deploy Test", "migration-guard", 2, Some("FAILURE")),
+                run_of("Deploy Test", "migration-guard", 1, Some("SKIPPED")),
+                run_of("Deploy Test", "migration-guard", 3, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, Vec::new());
+        assert_eq!(pr.failing_checks, Vec::<String>::new());
+        assert!(!pr.checks_running);
+    }
+
+    #[test]
+    fn a_passed_run_superseded_by_a_newer_failure_raises_ci() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                run_of("Deploy Test", "migration-guard", 2, Some("FAILURE")),
+                run_of("Deploy Test", "migration-guard", 1, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["migration-guard"]);
+    }
+
+    #[test]
+    fn a_failed_run_superseded_by_one_still_running_is_running() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                run_of("Deploy Test", "migration-guard", 2, None),
+                run_of("Deploy Test", "migration-guard", 1, Some("FAILURE")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, Vec::new());
+        assert_eq!(pr.failing_checks, Vec::<String>::new());
+        assert!(pr.checks_running);
+    }
+
+    /// Two workflows may each have a job of the same name; they are two
+    /// checks, and a newer run of one says nothing about the other.
+    #[test]
+    fn a_newer_run_in_another_workflow_supersedes_nothing() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                run_of("Deploy Test", "build", 1, Some("FAILURE")),
+                run_of("Release", "build", 2, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["build"]);
+    }
+
+    /// A workflow set to run on both a push and a pull request runs twice on
+    /// one head commit, and GitHub shows the two as separate checks.
+    #[test]
+    fn a_newer_run_for_another_trigger_event_supersedes_nothing() {
+        let mut on_push = run_of("Deploy Test", "build", 2, Some("SUCCESS"));
+        on_push["checkSuite"]["workflowRun"]["event"] = json!("push");
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![run_of("Deploy Test", "build", 1, Some("FAILURE")), on_push],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["build"]);
+    }
+
+    #[test]
+    fn an_app_check_reported_again_is_read_from_its_newest_run() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                app_run("circleci", "build", 1, Some("FAILURE")),
+                app_run("circleci", "build", 2, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, Vec::new());
+        assert_eq!(pr.failing_checks, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_newer_run_from_another_app_supersedes_nothing() {
+        let pr = row(json!({ "commits": checked_commits(
+            "FAILURE",
+            vec![
+                app_run("circleci", "build", 1, Some("FAILURE")),
+                app_run("buildkite", "build", 2, Some("SUCCESS")),
+            ],
+            false,
+        ) }));
+        assert_eq!(pr.blocked_reasons, vec![BlockedReason::Ci]);
+        assert_eq!(pr.failing_checks, vec!["build"]);
     }
 
     #[test]
